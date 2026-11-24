@@ -1,6 +1,12 @@
 package com.fujikon.app.dazz
 
 import com.fujikon.app.data.EditAdjustments
+import com.fujikon.app.data.LocalAdjustments
+import com.fujikon.app.data.LocalLayer
+import com.fujikon.app.data.LocalMask
+import com.fujikon.app.data.LocalParams
+import com.fujikon.app.data.PortraitRetouch
+import com.fujikon.app.data.PortraitStyle
 import com.fujikon.app.data.Preset
 import com.fujikon.app.ncp.BaseProfiles
 import com.fujikon.app.ncp.ColorGrading
@@ -30,6 +36,12 @@ import com.fujikon.app.ncp.PictureControlFormat
  * 暖奶油高光、肤色强保护且暖粉通透，叠加轻暗角与颗粒还原直闪质感。同样烘成
  * 33³ 3D LUT。
  *
+ * 1.6.74 直闪人像升级为「主体感知」：在 3D LUT 影调之外，挂一层「选择主体」
+ * 局部蒙版（[LocalMask.SubjectMask]，走端上 AI 语义分割、带指纹缓存），对识别
+ * 出的主体叠加闪光/反光板提亮（brightness + highlights + shadows），并在同一
+ * 选区内做人像美颜（磨皮/美白/红润/立体）。背景保持 LUT 的压黑直闪影调，主体
+ * 从背景中被「打亮」跳出——正是直闪人像的灵魂。预览与导出共用同一套蒙版管线。
+ *
  * 诚实边界：没有原图—成片配对，无法逐像素反推 Dazz 的内部 LUT；这里复刻的是
  * 样张呈现的风格指纹 + 富士公开色彩科学，属风格接近而非像素级移植。
  */
@@ -39,6 +51,8 @@ object DazzFujiPresets {
 
     /** 1.6.65 用新前缀让覆盖安装的用户退役旧 dazz2:/dazz: 并补入 3D LUT 新效果。 */
     private const val HASH_PREFIX = "dazz3:"
+    /** 1.6.74 直闪人像配方升级（主体闪光 + 美颜）的版本后缀，触发老用户原地升级。 */
+    const val FLASH_HASH_V2 = HASH_PREFIX + "film_flash_portrait_v2"
 
     private data class Spec(
         val slug: String,
@@ -47,7 +61,12 @@ object DazzFujiPresets {
         val filmLook: Int,
         val grain: Float,
         /** 暗角强度（0..100，正值压暗四角），用于模拟闪光随距离衰减。 */
-        val vignette: Float = 0f
+        val vignette: Float = 0f,
+        /**
+         * 1.6.74：是否叠加「主体闪光 + 人像美颜」局部蒙版。仅直闪人像为 true。
+         * contentHash 用 [contentHashOf] 中的版本后缀区分，触发老用户升级。
+         */
+        val subjectFlash: Boolean = false
     )
 
     private val SPECS: List<Spec> = listOf(
@@ -82,14 +101,50 @@ object DazzFujiPresets {
         Spec(
             slug = "film_flash_portrait",
             name = "Flash · 胶片直闪人像",
-            description = "复古胶片直闪人像：强反差压黑提白、肤色被「打亮」般通透暖粉，阴影带青绿、高光暖奶油白，轻暗角与细颗粒还原 90 年代傻瓜相机直闪质感。适合夜间、室内弱光与聚会人像。",
+            description = "复古胶片直闪人像：AI 识别主体后叠加快闪/反光板般提亮与自动人像美颜（磨皮、美白、红润、立体），主体通透暖粉从压黑背景中跳出；阴影带青绿、高光暖奶油白，轻暗角与细颗粒还原 90 年代傻瓜相机直闪质感。适合夜间、室内弱光与聚会人像。",
             filmLook = DazzFilmLut.LOOK_FLASH_PORTRAIT,
             grain = 14f,
-            vignette = 28f
+            vignette = 28f,
+            subjectFlash = true
         )
     )
 
     fun all(): List<Preset> = SPECS.map { it.toPreset() }
+
+    /**
+     * 1.6.74 主体闪光 + 人像美颜图层。
+     *
+     * 用「选择主体」蒙版（走端上 AI 语义分割、带分辨率无关指纹缓存）把效果严格
+     * 限制在人像主体上，背景保持 3D LUT 的压黑直闪影调。图层的影调参数模拟闪光
+     * 灯/反光板打亮主体：[LocalParams.brightness] 整体提亮、[LocalParams.highlights]
+     * 强化高光（额头/鼻梁）、[LocalParams.shadows] 轻微抬起暗部、暖调 [LocalParams.temperature]
+     * 让肤色暖粉。同一图层的 [PortraitRetouch] 在 grade 前对选区内皮肤做磨皮/美白/
+     * 红润/立体——渲染器只对 SubjectMask 图层执行局部美颜（见 LocalMaskRenderer）。
+     */
+    private fun subjectFlashLayer(): LocalLayer = LocalLayer(
+        id = "dazz_subject_flash",
+        name = "主体闪光",
+        mask = LocalMask.SubjectMask(
+            seedX = 0.5f, seedY = 0.42f, // 人像面部通常在上半部
+            tolerance = 0.62f, feather = 0.55f
+        ),
+        params = LocalParams(
+            brightness = 34f,   // 闪光/反光板主体提亮（渲染器 ×0.60 → +20 档）
+            highlights = 26f,   // 高光加强，模拟闪光打在额头鼻梁
+            shadows = 10f,      // 暗部轻抬，避免闪光后死黑
+            contrast = 6f,      // 主体更立体
+            saturation = 8f,    // 肤色更通透
+            temperature = 10f   // 轻微暖调，配合暖粉肤色
+        ),
+        strength = 92f,
+        portrait = PortraitRetouch(
+            style = PortraitStyle.CREAM.id,
+            smooth = 46f, whiten = 30f, blush = 16f, contour = 12f
+        )
+    )
+
+    private fun Spec.contentHashOf(): String =
+        if (subjectFlash) FLASH_HASH_V2 else HASH_PREFIX + slug
 
     private fun Spec.toPreset(): Preset {
         // curve 必须为 null：3D LUT 已含保色影调曲线，避免 1D 路径二次施加。
@@ -104,18 +159,23 @@ object DazzFujiPresets {
             colorGrading = ColorGrading(),
             description = description
         )
+        val adjustments = EditAdjustments(
+            grain = grain,
+            vignette = vignette,
+            local = if (subjectFlash) LocalAdjustments(listOf(subjectFlashLayer())) else LocalAdjustments.Neutral
+        )
         return Preset.from(
             control = control,
             id = "",
             fileName = "",
             fileSize = 0,
             isSample = false,
-            contentHash = HASH_PREFIX + slug,
+            contentHash = contentHashOf(),
             sourceName = SOURCE_NAME
         ).copy(
             name = name,
             filmLook = filmLook,
-            adjustments = EditAdjustments(grain = grain, vignette = vignette)
+            adjustments = adjustments
         )
     }
 }

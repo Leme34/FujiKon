@@ -212,7 +212,7 @@ class RepositoryRobolectricTest {
                 "dazz3:classic_u_superia400",
                 "dazz3:nostalgic_neg",
                 "dazz3:ofm_r_ricoh_neg",
-                "dazz3:film_flash_portrait"
+                com.fujikon.app.dazz.DazzFujiPresets.FLASH_HASH_V2
             ),
             first
         )
@@ -250,6 +250,39 @@ class RepositoryRobolectricTest {
         assertNull("v2 不应再有逐通道 curve", upgraded.curve)
         assertTrue("用户收藏应保留", upgraded.favorite)
         assertEquals("我最爱的滤镜", upgraded.note)
+        assertEquals("条目总数不应变化", seededCount(), reopened.presets.value.size)
+    }
+
+    @Test
+    fun upgradeReplacesLegacyFlashPresetWithSubjectFlashV2() = runBlocking {
+        repository.load()
+        // 伪造 1.6.73 旧版索引：直闪人像仍是纯 LUT（v1 hash、无局部图层），
+        // 并保留用户态（收藏 + 备注），模拟覆盖安装上来的老用户。
+        val v2 = com.fujikon.app.dazz.DazzFujiPresets.FLASH_HASH_V2
+        val index = java.io.File(context.filesDir, "presets/index.json")
+        val root = org.json.JSONObject(index.readText())
+        val array = root.getJSONArray("presets")
+        for (i in 0 until array.length()) {
+            val item = array.getJSONObject(i)
+            if (item.optString("contentHash") == v2) {
+                item.put("contentHash", "dazz3:film_flash_portrait")
+                item.put("favorite", true)
+                item.put("note", "直闪")
+                item.remove("local")
+            }
+        }
+        index.writeText(root.toString())
+
+        val reopened = PresetRepository(context)
+        reopened.load()
+
+        val upgraded = reopened.presets.value.firstOrNull { it.contentHash == v2 }
+        assertNotNull("升级后应存在 v2 主体闪光直闪", upgraded)
+        assertTrue("旧 v1 hash 应被清除",
+            reopened.presets.value.none { it.contentHash == "dazz3:film_flash_portrait" })
+        assertNotNull("v2 必须带主体闪光图层", upgraded!!.adjustments.local.layers.firstOrNull())
+        assertTrue("用户收藏应保留", upgraded.favorite)
+        assertEquals("直闪", upgraded.note)
         assertEquals("条目总数不应变化", seededCount(), reopened.presets.value.size)
     }
 

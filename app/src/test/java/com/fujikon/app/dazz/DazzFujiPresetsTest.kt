@@ -5,7 +5,11 @@ import com.fujikon.app.data.EditAdjustments
 import com.fujikon.app.data.Preset
 import com.fujikon.app.nic.builtInCloudPresets
 import com.fujikon.app.render.ImageRenderer
+import com.fujikon.app.render.MlMaps
+import com.fujikon.app.render.SelectionAiProvider
+import com.fujikon.app.render.SelectionMaskGenerator
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -83,10 +87,45 @@ class DazzFujiPresetsTest {
             listOf(
                 "dazz3:fxn_r_classic_neg", "dazz3:classic_u_superia400",
                 "dazz3:nostalgic_neg", "dazz3:ofm_r_ricoh_neg",
-                "dazz3:film_flash_portrait"
+                DazzFujiPresets.FLASH_HASH_V2
             ),
             hashes
         )
+    }
+
+    @Test
+    fun flashPortraitCarriesSubjectFlashAndPortraitRetouch() {
+        val flash = presets.first { it.filmLook == DazzFilmLut.LOOK_FLASH_PORTRAIT }
+        assertTrue("直闪预设应挂一层局部蒙版", flash.adjustments.local.layers.isNotEmpty())
+        val layer = flash.adjustments.local.layers.first()
+        assertTrue("必须是「选择主体」蒙版（AI 分割）", layer.mask is com.fujikon.app.data.LocalMask.SubjectMask)
+        assertTrue("图层必须启用", layer.enabled)
+        assertTrue("主体闪光强度应为显著正值", layer.strength > 50f)
+        // 闪光/反光板提亮参数：整体提亮 + 高光强化，且为正向。
+        assertTrue("brightness 应提亮主体", layer.params.brightness > 10f)
+        assertTrue("highlights 应强化高光", layer.params.highlights > 10f)
+        assertTrue("temperature 应为暖调", layer.params.temperature > 0f)
+        // 人像美颜：磨皮/美白必须启用，且严格挂在同一主体图层上。
+        assertTrue("应带局部人像美颜", !layer.portrait.isOff())
+        assertTrue("磨皮应启用", layer.portrait.smooth > 20f)
+        assertTrue("美白应启用", layer.portrait.whiten > 10f)
+        assertTrue("红润应启用", layer.portrait.blush > 0f)
+        assertTrue("局部蒙版应被判定为需要原图分析（AI 主体）", flash.adjustments.local.hasContentAwareMasks())
+        // 其余四款胶片不应被牵连出主体闪光图层。
+        presets.filter { it.filmLook != DazzFilmLut.LOOK_FLASH_PORTRAIT }.forEach {
+            assertTrue("${it.name} 不应带主体闪光图层", it.adjustments.local.layers.isEmpty())
+        }
+    }
+
+    @Test
+    fun jsonRoundTripKeepsSubjectFlashLayer() = runBlocking {
+        val flash = presets.first { it.filmLook == DazzFilmLut.LOOK_FLASH_PORTRAIT }
+        val restored = Preset.fromJson(flash.toJson())
+        assertEquals(1, restored.adjustments.local.layers.size)
+        val layer = restored.adjustments.local.layers.first()
+        assertTrue(layer.mask is com.fujikon.app.data.LocalMask.SubjectMask)
+        assertEquals(layer.params.brightness, restored.adjustments.local.layers.first().params.brightness, 0.0001f)
+        assertEquals(layer.portrait.smooth, restored.adjustments.local.layers.first().portrait.smooth, 0.0001f)
     }
 
     @Test
@@ -187,6 +226,74 @@ class DazzFujiPresetsTest {
             assertTrue("${p.name} 亮度不应大幅偏离原图 ($luma vs $baseLuma)", kotlin.math.abs(luma - baseLuma) < 55f)
             assertTrue("${p.name} 红蓝通道不得严重拉偏 ($rb)", kotlin.math.abs(rb) < 70f)
         }
+    }
+
+    /** 测试结束务必还原 provider，避免污染其它用例。 */
+    @After
+    fun clearAiProvider() {
+        SelectionMaskGenerator.provider = null
+    }
+
+    /**
+     * 端到端证明「主体闪光」真的生效：注入一个把画面中心判为 AI 主体的假 provider，
+     * 分别渲染带闪光图层的直闪预设、与剥离了 local 图层的同一 LUT，中心区域应被
+     * 明显打亮，而边缘背景几乎不变（局部蒙版的作用域正确）。
+     */
+    @Test
+    fun subjectFlashBrightensAiSelectedSubjectOnly() = runBlocking {
+        // 假 AI：中心椭圆内是主体（概率 1），四周为背景（0）。椭圆足够小，
+        // 让「中心采样」完全落在主体内、「四角采样」完全落在主体外（含羽化带）。
+        SelectionMaskGenerator.provider = SelectionAiProvider { _, _, _, side ->
+            val n = side * side
+            val s = FloatArray(n)
+            for (y in 0 until side) for (x in 0 until side) {
+                val u = (x + 0.5f) / side - 0.5f
+                val v = (y + 0.5f) / side - 0.5f
+                s[y * side + x] = if ((u * u) / 0.0256f + (v * v) / 0.0256f < 1f) 1f else 0f
+            }
+            MlMaps(side, s, FloatArray(n))
+        }
+        val flash = presets.first { it.filmLook == DazzFilmLut.LOOK_FLASH_PORTRAIT }
+        val bare = flash.copy(adjustments = flash.adjustments.copy(local = com.fujikon.app.data.LocalAdjustments.Neutral))
+        val src = subjectSource()
+        val renderer = ImageRenderer()
+        val withFlash = renderer.render(src, flash, forExport = false)
+        val withoutFlash = renderer.render(src, bare, forExport = false)
+
+        val cw = lumaPatch(withFlash, cx = true)
+        val cwo = lumaPatch(withoutFlash, cx = true)
+        val ew = lumaPatch(withFlash, cx = false)
+        val ewo = lumaPatch(withoutFlash, cx = false)
+        assertTrue("AI 主体中心应被闪光明显打亮（with=$cw vs without=$cwo）", cw - cwo > 6f)
+        assertTrue("背景中心之外应几乎不受影响（with=$ew vs without=$ewo）", kotlin.math.abs(ew - ewo) < 4f)
+    }
+
+    /** 中性偏灰的大图，便于观察提亮；右上角为正方形构图。 */
+    private fun subjectSource(): Bitmap {
+        val width = 96
+        val height = 96
+        val pixels = IntArray(width * height) { (0xFF shl 24) or (110 shl 16) or (110 shl 8) or 110 }
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    /** 取中心小方阵（主体）或四角小方阵（背景）的平均亮度。 */
+    private fun lumaPatch(bitmap: Bitmap, cx: Boolean): Float {
+        val w = bitmap.width; val h = bitmap.height
+        val px = IntArray(w * h)
+        bitmap.getPixels(px, 0, w, 0, 0, w, h)
+        var sum = 0f; var count = 0
+        for (y in 0 until h) for (x in 0 until w) {
+            val inCenter = x in (w * 0.44f).toInt()..(w * 0.56f).toInt() &&
+                y in (h * 0.44f).toInt()..(h * 0.56f).toInt()
+            val inCorner = (x < w * 0.16f || x > w * 0.84f) && (y < h * 0.16f || y > h * 0.84f)
+            val include = if (cx) inCenter else inCorner
+            if (include) {
+                val c = px[y * w + x]
+                sum += ((c shr 16) and 0xFF) * 0.299f + ((c shr 8) and 0xFF) * 0.587f + (c and 0xFF) * 0.114f
+                count++
+            }
+        }
+        return sum / count.coerceAtLeast(1)
     }
 
     private fun neutralSource(): Bitmap {

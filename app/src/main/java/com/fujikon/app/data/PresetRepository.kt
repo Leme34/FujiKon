@@ -181,7 +181,10 @@ class PresetRepository(private val context: Context) {
     private fun upgradeBuiltInSamplesLocked(list: List<Preset>): List<Preset> {
         // old content hash -> the new template that replaces it
         val upgrades = mapOf(
-            "local:workstyle16_tonal_v1" to WorkStyle16Preset.CONTENT_HASH
+            "local:workstyle16_tonal_v1" to WorkStyle16Preset.CONTENT_HASH,
+            // 1.6.74：直闪人像从纯 3D LUT 升级为「主体闪光 + 人像美颜」配方，
+            // 老用户原地替换以拿到新效果，同时保留收藏/备注/软删除状态。
+            "dazz3:film_flash_portrait" to com.fujikon.app.dazz.DazzFujiPresets.FLASH_HASH_V2
         )
         if (list.none { it.isSample && it.fileName.isBlank() && it.contentHash in upgrades }) {
             return list
