@@ -46,6 +46,8 @@ object QualityOperators {
      * 进入像素循环前一次性算好（256 桶，0.25 灰阶精度，量化不可见）。
      */
     private const val LUT_SIZE = 256
+    /** 降噪 exp 查表上界：3 × 255² = 195075，覆盖 dr/dg/db∈[-255,255] 的所有 d²。 */
+    private const val MAX_COLOR_DIST_SQ = 195075
     private val GRAIN_WEIGHT_LUT = FloatArray(LUT_SIZE) { i ->
         val luma = i / (LUT_SIZE - 1).toFloat()
         0.35f + 0.65f * (1f - smoothstep(0.55f, 1f, luma))
@@ -81,6 +83,31 @@ object QualityOperators {
         val radius = if (strength > 0.65f) 2 else 1
         val mix = strength * 0.88f
 
+        // 1.6.96 性能：颜色距离平方 d2 = dr²+dg²+db² 必为整数（dr/dg/db 均为
+        // 两像素通道之差，∈[-255,255]，故 d2∈[0,195075]）。旧实现每像素对
+        // 每个邻居调用一次超越函数 exp(-d2/twoSigma2)（radius=2 时高达 24 次/
+        // 像素），20M 照片导出即数亿次 exp。改为一次性填表 + O(1) 查表：
+        // LUT[i] = exp(-i/twoSigma2) 与原 exp(-d2/twoSigma2) 逐位一致；邻居偏移
+        // 与空间权重 1/(1+dx²+dy²) 只依赖 radius，也预计算。遍历顺序保持 dy 外
+        // dx 内，累加顺序不变，因此输出与原实现逐像素完全相同（画质无损）。
+        val expLut = FloatArray(MAX_COLOR_DIST_SQ + 1) { i -> exp(-(i.toFloat()) / twoSigma2) }
+        val count = (2 * radius + 1) * (2 * radius + 1) - 1
+        val dxs = IntArray(count)
+        val dys = IntArray(count)
+        val spatials = FloatArray(count)
+        var k = 0
+        for (dy in -radius..radius) {
+            for (dx in -radius..radius) {
+                if (dx == 0 && dy == 0) continue
+                dxs[k] = dx
+                dys[k] = dy
+                // Spatial term keeps the filter compact; colour term is what
+                // actually preserves hair / fabric edges.
+                spatials[k] = 1f / (1f + dx * dx + dy * dy)
+                k++
+            }
+        }
+
         for (y in fromRow until toRow) {
             if ((y and 0x0F) == 0) checkCancelled(job)
             var i = y * width
@@ -90,23 +117,19 @@ object QualityOperators {
                 val cg = ((c shr 8) and 0xFF).toFloat()
                 val cb = (c and 0xFF).toFloat()
                 var sumR = 0f; var sumG = 0f; var sumB = 0f; var sumW = 0f
-                for (dy in -radius..radius) {
-                    val sy = (y + dy).coerceIn(0, height - 1)
-                    for (dx in -radius..radius) {
-                        if (dx == 0 && dy == 0) continue
-                        val sx = (x + dx).coerceIn(0, width - 1)
-                        val n = source[sy * width + sx]
-                        val nr = ((n shr 16) and 0xFF).toFloat()
-                        val ng = ((n shr 8) and 0xFF).toFloat()
-                        val nb = (n and 0xFF).toFloat()
-                        val dr = nr - cr; val dg = ng - cg; val db = nb - cb
-                        val d2 = dr * dr + dg * dg + db * db
-                        // Spatial term keeps the filter compact; colour term
-                        // is what actually preserves hair / fabric edges.
-                        val spatial = 1f / (1f + dx * dx + dy * dy)
-                        val w = exp(-d2 / twoSigma2) * spatial
-                        sumR += nr * w; sumG += ng * w; sumB += nb * w; sumW += w
-                    }
+                var n = 0
+                while (n < count) {
+                    val sy = (y + dys[n]).coerceIn(0, height - 1)
+                    val sx = (x + dxs[n]).coerceIn(0, width - 1)
+                    val pixel = source[sy * width + sx]
+                    val nr = ((pixel shr 16) and 0xFF).toFloat()
+                    val ng = ((pixel shr 8) and 0xFF).toFloat()
+                    val nb = (pixel and 0xFF).toFloat()
+                    val dr = nr - cr; val dg = ng - cg; val db = nb - cb
+                    val d2 = dr * dr + dg * dg + db * db
+                    val w = expLut[d2.toInt()] * spatials[n]
+                    sumR += nr * w; sumG += ng * w; sumB += nb * w; sumW += w
+                    n++
                 }
                 if (sumW > 0f) {
                     val avgR = sumR / sumW; val avgG = sumG / sumW; val avgB = sumB / sumW

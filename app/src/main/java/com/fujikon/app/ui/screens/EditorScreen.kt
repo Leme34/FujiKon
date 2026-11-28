@@ -763,6 +763,8 @@ fun EditorScreen(
             onPreview = { adjustments, field ->
                 viewModel.setAdjustments(adjustments, field)
             },
+            // 1.6.96：滑块拖动中先用低分辨率即时预览跟手，松手仍走 onPreview 高清成片。
+            onFastPreview = { viewModel.setAdjustmentsFast(it) },
             onToneCurvePreview = viewModel::setToneCurve,
             onClearToneCurve = viewModel::clearToneCurveOverride,
             onClearAllCurves = viewModel::clearAllCurveOverrides,

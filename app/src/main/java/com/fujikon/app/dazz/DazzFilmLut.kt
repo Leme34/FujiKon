@@ -67,7 +67,12 @@ object DazzFilmLut {
 
         fun sample(r: Int, g: Int, b: Int): Int {
             val key = (r shl 16) or (g shl 8) or b
-            val slot = key and (CACHE_SIZE - 1)
+            // 1.6.96：旧槽位 `key and (CACHE_SIZE-1)` 只取低 18 位 —— R 仅剩
+            // 低 2 位参与，R 高 6 位相同的颜色全部撞进同一槽（约 64 路冲突），
+            // 相机照片阴影/高光同色相但 R 接近的像素极多，命中率被压得很低。
+            // 用 32 位乘法哈希把 R/G/B 均匀混合后取高位槽，冲突率大幅下降；
+            // 命中仍是一次原子读、结果与 sampleCore 逐位一致，画质无损。
+            val slot = ((key * HASH_MULTIPLIER) ushr HASH_SHIFT) and (CACHE_SIZE - 1)
             val cached = entries.get(slot)
             if (((cached ushr 32).toInt() - 1) == key) return cached.toInt()
             val value = sampleCore(lut, r, g, b)
@@ -76,7 +81,12 @@ object DazzFilmLut {
         }
     }
 
-    private const val CACHE_SIZE = 1 shl 18
+    /** 缓存条目数（2 的幂）；2^20 = 8MB，比原 2^18 大 4 倍以承载相机照片的丰富色值。 */
+    private const val CACHE_SIZE = 1 shl 20
+    /** 32 位奇数乘法哈希常数（Knuth 黄金比），使 24bit key 均匀散布到槽位。 */
+    private const val HASH_MULTIPLIER = -1640531527 // 0x9E3779B1 as signed int
+    /** 取乘法结果高位作为槽索引：32 - log2(CACHE_SIZE) = 32 - 20 = 12。 */
+    private const val HASH_SHIFT = 12
 
     /** 0..255 输入对应的格点下标与插值权重，只依赖 N，全局算一次。 */
     private val SAMPLE_INDEX = IntArray(256)

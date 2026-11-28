@@ -344,7 +344,9 @@ fun AdjustmentsSheet(
     /** Current rendered preview, shown while picking a colour. */
     previewBitmap: Bitmap? = null,
     /** Hide the strength control when "无（保留原图）" is selected. */
-    presetStrengthEnabled: Boolean = true
+    presetStrengthEnabled: Boolean = true,
+    /** 1.6.96：滑块拖动中的低分辨率即时预览；松手后仍走 [onPreview] 出高清。 */
+    onFastPreview: (EditAdjustments) -> Unit = {}
 ) {
     val screenHeight = LocalConfiguration.current.screenHeightDp
     val sheetHeight = (screenHeight * 0.56f).dp
@@ -381,6 +383,12 @@ fun AdjustmentsSheet(
     fun updateDraft(field: String?, update: (EditAdjustments) -> EditAdjustments) {
         draft = update(draft).normalized()
         // Intentionally no preview: the host renders once on release.
+    }
+
+    /** 1.6.96：滑块拖动中用低分辨率即时预览，松手仍走 [previewNow] 出高清。 */
+    fun updateDraftFast(field: String?, update: (EditAdjustments) -> EditAdjustments) {
+        draft = update(draft).normalized()
+        onFastPreview(draft)
     }
 
     // Always consume back while the sheet is open. Disabling the handler while
@@ -579,7 +587,7 @@ fun AdjustmentsSheet(
                                     valueRange = 0f..100f,
                                     step = 1f,
                                     onValueChange = { value ->
-                                        updateDraft("预设强度") { it.copy(presetStrength = value) }
+                                        updateDraftFast("预设强度") { it.copy(presetStrength = value) }
                                     },
                                     onValueChangeFinished = { previewNow("预设强度") },
                                     // Double-tap resets to the full look, not to zero.
@@ -615,7 +623,7 @@ fun AdjustmentsSheet(
                                     valueRange = spec.range,
                                     step = spec.step,
                                     onValueChange = { value ->
-                                        updateDraft(spec.label) { spec.set(it, value) }
+                                        updateDraftFast(spec.label) { spec.set(it, value) }
                                     },
                                     onValueChangeFinished = { previewNow(spec.label) },
                                     onReset = {

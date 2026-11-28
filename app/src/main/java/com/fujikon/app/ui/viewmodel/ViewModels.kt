@@ -870,6 +870,19 @@ class EditorViewModel(
     private var aiJob: Job? = null
 
     /**
+     * 1.6.96 交互分级预览：拖动调节滑块时的低分辨率原图缓存（最长边 1024）。
+     * 与 2048 的 [originalCache] 分离，避免为每次拖动重新解码 20M JPEG：
+     * 首次拖动解码一张 1024 小图常驻，后续拖动都在这张小图上跑渲染，
+     * 松手后再由 [renderCurrent] 渲染 2048 高清成片覆盖。最终画质不变。
+     */
+    private val fastOriginalCache = object : LruCache<Long, Bitmap>(4) {
+        override fun sizeOf(key: Long, value: Bitmap): Int = 1
+        override fun entryRemoved(evicted: Boolean, key: Long, oldValue: Bitmap, newValue: Bitmap?) {}
+    }
+    internal val fastPreviewMaxDimension: Int
+        get() = (previewMaxDimension / 2).coerceIn(720, 1024)
+
+    /**
      * 一帧渲染结果的完整身份：影响 `renderCurrent()` 输出的全部输入。
      *
      * 只要这组字段相同，渲染出的位图就逐像素相同，因此可以安全地复用缓存帧，
@@ -1611,6 +1624,51 @@ class EditorViewModel(
         val key = if (changedField.isNullOrBlank()) "adjust" else "adjust:$changedField"
         recordHistory(label, coalesceKey = key)
         renderCurrent()
+    }
+
+    /**
+     * 1.6.96 交互分级预览：调节滑块拖动过程中即时给出的低分辨率预览。
+     * 只更新画面（[UiState.rendered]），不改正式编辑状态、不记历史、不写帧缓存、
+     * 不污染高清成片；松手时的 [setAdjustments] 会用同样的参数渲染 2048 高清覆盖。
+     * 渲染在 1024 小图上跑，配合 [fastOriginalCache] 免去重复解码 20M JPEG，
+     * 因此拖动跟手、不再每次都等大图解码 + 全尺寸渲染。
+     */
+    fun setAdjustmentsFast(adjustments: EditAdjustments) {
+        val snapshot = _state.value
+        val photo = snapshot.currentPhoto ?: return
+        val preset = snapshot.currentPreset ?: return
+        renderJob?.cancel()
+        val generation = ++renderGeneration
+        renderJob = viewModelScope.launch {
+            withContext<Unit>(renderDispatcher) {
+                try {
+                    ensureActive()
+                    val fastOriginal = fastOriginalCache.get(photo.id) ?: run {
+                        val decoded = BitmapLoader.decodePreview(
+                            context, photo.uri, fastPreviewMaxDimension
+                        ) ?: return@withContext
+                        fastOriginalCache.put(photo.id, decoded)
+                        decoded
+                    }
+                    ensureActive()
+                    val fastPreset = preset.copy(adjustments = adjustments.normalized())
+                    val fastFrame = renderer.render(fastOriginal, fastPreset, forExport = false)
+                    if (generation == renderGeneration &&
+                        _state.value.currentPhoto?.id == photo.id
+                    ) {
+                        _state.update { current ->
+                            if (generation != renderGeneration ||
+                                current.currentPhoto?.id != photo.id
+                            ) current else current.copy(rendered = fastFrame, loading = false)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    // 快速预览失败被忽略：松手后的正式渲染会给出正确高清结果。
+                }
+            }
+        }
     }
 
     /**
