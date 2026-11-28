@@ -45,8 +45,8 @@ class ExportManager(
         val failures: List<String>
     )
 
-    /** 批量导出的并发度与单张解码上限（内存安全前提下算得）。 */
-    private data class Parallelism(val permits: Int, val perLongest: Int)
+    /** 批量导出的并发度（内存安全前提下算得）。 */
+    private data class Parallelism(val permits: Int)
 
     suspend fun export(
         photos: List<PhotoItem>,
@@ -82,7 +82,20 @@ class ExportManager(
         //
         // 每张仍独立走 [exportOne] 的 OOM 逐级降级重试，因此并发不会牺牲
         // 成功率；信号量限制在途张数，进度用原子计数只增不减。
-        val parallel = parallelism(photos.size)
+        // 1.6.97 保真：预读每张原图最长边（inJustDecodeBounds，开销极小）。
+        // 首档一律按原图全分辨率导出，绝不预先缩水；只有当原图超过安全上限
+        // 且存在多张大图时才改串行，避免并发全分辨率位图触发 OOM 降级。
+        val originalLongests = photos.map { photo ->
+            val w = photo.width
+            val h = photo.height
+            if (w > 0 && h > 0) {
+                maxOf(w, h)
+            } else {
+                BitmapLoader.readBounds(context, photo.uri)?.let { maxOf(it.first, it.second) }
+                    ?: BitmapLoader.maxExportLongest()
+            }
+        }
+        val parallel = parallelism(photos.size, originalLongests)
         val saved = Collections.synchronizedList(mutableListOf<Uri>())
         val failures = Collections.synchronizedList(mutableListOf<String>())
         val doneCount = AtomicInteger(0)
@@ -102,7 +115,7 @@ class ExportManager(
 
         emit(Progress(0, photos.size, "", ""))
         coroutineScope {
-            photos.map { photo ->
+            photos.mapIndexed { index, photo ->
                 async {
                     gate.withPermit {
                         coroutineContext.ensureActive()
@@ -110,7 +123,7 @@ class ExportManager(
                         emit(Progress(inFlight, photos.size, photo.displayName, ""))
                         val photoPreset = presetFor(photo.id, preset, presetsByPhoto)
                         val result = exportOne(
-                            photo, photoPreset, options, parallel.perLongest, finalImageUris,
+                            photo, photoPreset, options, originalLongests[index], finalImageUris,
                             inFlight, photos.size, emit
                         )
                         when (result) {
@@ -130,19 +143,20 @@ class ExportManager(
     /**
      * 计算导出的 (并发度, 单张解码最长边上限)。
      *
-     * 1.6.71 画质修复：旧实现把单张上限按 √并发下调（4 并发时
-     * 4900→2450），再叠加 [BitmapLoader.decodeFullLimited] 的 2 的幂降采样
-     * （2450→1225），十几 MP 的原图被缩到约 1.5MP，导出 JPG 仅几百 K。
-     * 现在画质作为硬指标，不再为了并发牺牲分辨率：
-     * - 单张上限恒为 [BitmapLoader.maxExportLongest]（约 4900），不缩水。
-     * - 并发度降到 2：既保留「张与张的解码/写入在双核上重叠」的提速
-     *   （1.6.68 的诉求），又把同时在堆的全分辨率位图压到 2 张以内，
-     *   避免触发 OOM 逐级降级（降级同样损画质）。render 内部本就多核并行。
+     * 1.6.97 保真优先：单张上限不再硬性压到 4900，而是每张按自身原图全分辨率
+     * 导出（见 [exportOne] 的降级阶梯），因此这里只决定「并发几张」：
+     * - 只有一张：单张全分辨率，无需并发。
+     * - 多张且原图都不大（最长边 <= 安全上限）：2 并发，张与张的解码/写入
+     *   在双核上重叠提速（1.6.68 的诉求）。
+     * - 多张且含大图（最长边 > 安全上限，如 6016 的 20M 相机原图）：改串行。
+     *   两张全分辨率大图同时在堆会远超安全像素上限而触发 OOM 逐级降级
+     *   （降级同样损画质、且重试更慢），串行反而「不缩水 + 不重试」更快。
      */
-    private fun parallelism(photoCount: Int): Parallelism {
-        val single = BitmapLoader.maxExportLongest()
-        val permits = if (photoCount <= 1) 1 else 2
-        return Parallelism(permits = permits, perLongest = single)
+    private fun parallelism(photoCount: Int, originalLongests: List<Int>): Parallelism {
+        val safe = BitmapLoader.maxExportLongest()
+        val hasOversized = originalLongests.any { it > safe }
+        val permits = if (photoCount <= 1 || hasOversized) 1 else 2
+        return Parallelism(permits = permits)
     }
 
     private sealed interface OneResult {
@@ -158,7 +172,7 @@ class ExportManager(
         photo: PhotoItem,
         preset: Preset,
         options: Options,
-        maxLongest: Int,
+        originalLongest: Int,
         finalImageUris: Map<Long, Uri>,
         index: Int,
         total: Int,
@@ -192,14 +206,16 @@ class ExportManager(
             }
         }
 
-        // 普通照片：最长边 1.0 → 0.7 → 0.5 → 0.36 逐级降级。每次降级前释放上一份
-        // 位图并触发 GC，避免连续 OOM。内存允许时仍保全分辨率（maxLongest 已是安全上限）。
+        // 1.6.97 保真阶梯：首档一律用原图全分辨率（originalLongest），不再预先
+        // 砍到 4900 —— 20M 相机原图（长边 6016）得以原样导出。只有真正发生
+        // OOM 才按原图长边的 0.7 / 0.5 / 0.36 逐级降级（对任意尺寸都有多档可退，
+        // 小图同样保留降级能力）。每次降级前释放上一份位图并触发 GC。
         val steps = listOf(
-            maxLongest,
-            (maxLongest * 0.7f).toInt(),
-            (maxLongest * 0.5f).toInt(),
-            (maxLongest * 0.36f).toInt()
-        )
+            originalLongest,
+            (originalLongest * 0.7f).toInt(),
+            (originalLongest * 0.5f).toInt(),
+            (originalLongest * 0.36f).toInt()
+        ).distinct().sortedDescending()
         var lastErr: String? = null
         for (longest in steps) {
             var source: android.graphics.Bitmap? = null

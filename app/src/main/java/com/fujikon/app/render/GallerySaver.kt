@@ -43,10 +43,11 @@ object GallerySaver {
             FileOutputStream(temp).use { output ->
                 val compressed = bitmap.compress(
                     if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG,
-                    // 1.6.92：JPEG quality=100 是最慢编码档，对 20M 全分辨率成片
-                    // 要耗时数秒且文件膨胀；92 属视觉无损的高质量区间（项目
-                    // ExportFidelityTest 亦以 92 作高保真基准），编码明显更快、
-                    // 文件更小，成片分辨率与画质观感不变。PNG 无损，质量值忽略。
+                    // 1.6.97：JPEG quality 从 92 提升到 95（视觉近无损甜点档）。
+                    // 95 保留更多高频细节（纹理/渐变不再出现轻微块状），而编码
+                    // 速度与文件体积仍远优于 100（100 是最慢编码档且文件膨胀
+                    // 明显）——在"保证速度前提下最大程度保真"的取舍下取 95。
+                    // PNG 为无损格式，此值被忽略。
                     JPEG_QUALITY,
                     output
                 )
@@ -138,5 +139,6 @@ object GallerySaver {
     private fun sanitize(name: String): String =
         name.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_").trim()
 
-    private const val JPEG_QUALITY = 92
+    /** 高保真 JPEG 质量：视觉近无损档，兼顾编码速度。1.6.97 由 92 提升到 95。 */
+    internal const val JPEG_QUALITY = 95
 }

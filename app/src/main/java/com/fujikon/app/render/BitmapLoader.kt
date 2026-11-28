@@ -124,9 +124,12 @@ object BitmapLoader {
         uri: Uri,
         maxLongest: Int = maxExportLongest()
     ): Bitmap? = withContext(Dispatchers.IO) {
-        runCatching {
+        // 1.6.97：OOM 必须透传给导出端的逐级降级重试，不能被吞成 null
+        // （吞掉会把「内存不足」误报为「无法读取照片」并放弃保真降级）。
+        // 其余解码异常仍按既有语义返回 null。
+        try {
             val orientation = readOrientation(context, uri)
-            val bounds = readBounds(context, uri) ?: return@runCatching null
+            val bounds = readBounds(context, uri) ?: return@withContext null
             val longest = max(bounds.first, bounds.second)
             // 采样后最长边仍 >= 上限的最小 2 的幂；长图不会一次解到全分辨率。
             var sample = 1
@@ -147,9 +150,13 @@ object BitmapLoader {
             }
             val decoded = context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, options)
-            } ?: return@runCatching null
+            } ?: return@withContext null
             applyOrientation(decoded, orientation)
-        }.getOrNull()
+        } catch (e: OutOfMemoryError) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
     }
 
     fun readOrientation(context: Context, uri: Uri): Int {
