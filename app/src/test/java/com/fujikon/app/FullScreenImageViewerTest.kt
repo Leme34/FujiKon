@@ -2,10 +2,12 @@ package com.fujikon.app
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.compose.ui.test.down
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.up
 import com.fujikon.app.ui.components.FullScreenImageViewer
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -53,7 +55,21 @@ class FullScreenImageViewerTest {
             down(center)
             up()
         }
+        Thread.sleep(500)
         rule.waitForIdle()
         assertEquals("double-tap zoom must not dismiss the viewer", 0, dismissed)
+    }
+
+    @Test
+    fun singleTapOnPictureDismisses() {
+        var dismissed = 0
+        rule.setContent {
+            FullScreenImageViewer(bitmap = sampleBitmap(), onDismiss = { dismissed++ })
+        }
+
+        // 单击（等裁决窗口结束）应关闭全屏。
+        rule.onNodeWithTag("fullscreen_preview").performTouchInput { down(center); up() }
+        rule.waitUntil(3_000) { dismissed == 1 }
+        assertEquals("single tap on picture should dismiss the viewer", 1, dismissed)
     }
 }

@@ -29,19 +29,24 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.min
 
+/** 单击裁决窗口：与双击判定共享同一时间窗，保证单击/双击互不误触。 */
+private const val TAP_DECIDE_WINDOW_MS = 300L
+
 /**
  * Shows a bitmap with pinch-zoom and panning. Holding one finger still for
  * ~430 ms toggles the before/after comparison while the finger is down.
  *
- * 1.6.99：可选用 [onSingleTap] 接管单击（短按、未移动、未长按），用于打开
- * 全屏查看器；一旦提供，预览区自带的双击缩放即让位给全屏层，避免「第一次
- * 单击就进全屏、预览区双击缩放再无机会完成」的手势冲突。
+ * 1.6.100：新增可选 [onSingleTap]（短按、未移动、未长按、未多指）。为避免
+ * 「单击与双击手势重叠」，单击用 [TAP_DECIDE_WINDOW_MS] 延迟裁决：窗口内
+ * 出现第二下即撤销单击、执行原有双击缩放；窗口结束仍无第二下才触发单击。
+ * 因此预览区/全屏的原有双击缩放、双指缩放、长按对比逻辑全部保持不变。
  * [enableCompare] 供全屏查看器关闭长按对比（全屏下无原图可比，也不应震动）。
  */
 @Composable
@@ -52,7 +57,7 @@ fun ZoomableImage(
     onComparingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     resetKey: Any? = bitmap,
-    /** 单击（短按、未移动、未长按）回调；提供后预览区不再自行处理双击缩放。 */
+    /** 单击回调（延迟裁决后触发）；预览区用于打开全屏，全屏层用于关闭。 */
     onSingleTap: (() -> Unit)? = null,
     /** 是否启用长按对比原图；全屏查看器传 false。 */
     enableCompare: Boolean = true
@@ -82,6 +87,9 @@ fun ZoomableImage(
             }
             .pointerInput(resetKey, viewSize) {
                 coroutineScope {
+                    // 延迟裁决任务必须在多次 awaitEachGesture 之间存活：
+                    // 下一指按下时若它仍在等待，就取消它并按双击缩放处理。
+                    var pendingSingleTap: Job? = null
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val downTime = System.currentTimeMillis()
@@ -141,25 +149,33 @@ fun ZoomableImage(
 
                         val duration = System.currentTimeMillis() - downTime
                         if (!moved && maxPointers == 1 && duration < 300) {
-                            if (onSingleTap != null) {
-                                // 预览区单击进入全屏；双击/双指缩放交给全屏层处理。
-                                onSingleTap()
+                            val now = System.currentTimeMillis()
+                            // 双击判定优先：窗口内的第二下撤销待裁决的单击。
+                            if (now - lastTapTime < TAP_DECIDE_WINDOW_MS) {
+                                pendingSingleTap?.cancel()
+                                pendingSingleTap = null
                                 lastTapTime = 0L
-                            } else {
-                                val now = System.currentTimeMillis()
-                                if (now - lastTapTime < 320) {
-                                    if (scale > 1.05f) {
-                                        scale = 1f
-                                        offset = Offset.Zero
-                                    } else {
-                                        scale = 2.5f
-                                        offset = Offset.Zero
-                                    }
-                                    lastTapTime = 0L
+                                if (scale > 1.05f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
                                 } else {
-                                    lastTapTime = now
+                                    scale = 2.5f
+                                    offset = Offset.Zero
+                                }
+                            } else {
+                                lastTapTime = now
+                                if (onSingleTap != null) {
+                                    pendingSingleTap = launch {
+                                        delay(TAP_DECIDE_WINDOW_MS)
+                                        pendingSingleTap = null
+                                        onSingleTap()
+                                    }
                                 }
                             }
+                        } else {
+                            // 拖动 / 多指 / 长按都不是单击，撤销待裁决的单击。
+                            pendingSingleTap?.cancel()
+                            pendingSingleTap = null
                         }
                     }
                 }

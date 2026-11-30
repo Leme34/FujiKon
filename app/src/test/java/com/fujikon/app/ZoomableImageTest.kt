@@ -84,8 +84,40 @@ class ZoomableImageTest {
         }
 
         rule.onNodeWithTag("zoom").performTouchInput { down(center); up() }
-        rule.waitForIdle()
+        // 单击需等 300ms 裁决窗口结束（期间没有第二下）才触发。
+        rule.waitUntil(3_000) { taps == 1 }
         assertTrue("a short single tap should fire the full-screen callback", taps == 1)
+    }
+
+    @Test
+    fun doubleTapMustNotFireSingleTapCallback() {
+        // 核心：双击缩放与单击共存，第二下必须撤销单击裁决。
+        val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+        var taps = 0
+
+        rule.setContent {
+            ZoomableImage(
+                bitmap = bitmap,
+                original = null,
+                comparing = false,
+                onComparingChange = {},
+                modifier = Modifier
+                    .size(180.dp)
+                    .testTag("zoom"),
+                onSingleTap = { taps++ }
+            )
+        }
+
+        rule.onNodeWithTag("zoom").performTouchInput {
+            down(center); up()
+            down(center); up()
+        }
+        // 等过裁决窗口：若双击误触单击，taps 会变成 1。
+        Thread.sleep(500)
+        rule.waitForIdle()
+        assertTrue("double tap must zoom, never fire the single-tap callback", taps == 0)
     }
 
     @Test
