@@ -60,9 +60,24 @@ object PhotoUnderstandingEngine {
      * 综合三路证据。所有模型不可用时退化为既有的严格启发式人体检测，
      * 保证老设备 / 纯 JVM 环境行为不劣化（但绝不会凭肤色占比乱猜）。
      */
+    /**
+     * 1.6.98 提速：两路推理（人脸 / 人体）的结果**只**用于决定「是否写入人像
+     * 美颜参数」。当场景已明确禁止美颜（美食 / 风景 / 夜景 / 文档）时，
+     * [PhotoUnderstanding.beautyAllowed] 恒为 false、[PhotoUnderstanding.beautyCoverage]
+     * 不被任何求解读取——此时这两路推理结果永不会被使用，直接跳过可省去真机上
+     * 最重的两次 TFLite 推理（EfficientNet 场景之外的 BlazeFace + ADE20K/VOC 分割）。
+     *
+     * 对风景 / 街景这类照片（用户 14.95M 样片即为此类），这把每张图的理解从
+     * 三路模型降到一路场景分类，且不改变任何最终像素或提示结论：
+     * - person / face 记为 null，与「未检出人体」在 [beautyAllowed] 上完全等价；
+     * - [sourceLabel] 仅少一个「·人体/人脸」后缀（本就不美颜，不影响调节）。
+     */
     fun understand(source: Bitmap?): PhotoUnderstanding {
         if (source == null) return PhotoUnderstanding.UNKNOWN
         val scene = sceneDetector.detect(source) ?: SceneEvidence.UNKNOWN
+        if (scene.scene.blocksBeauty) {
+            return PhotoUnderstanding(null, scene, null)
+        }
         val face = faceDetector.detect(source)
 
         // 人脸检测可用且明确检出 → 决定性证据，直接确证人体。

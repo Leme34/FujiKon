@@ -150,33 +150,34 @@ fun HistogramCard(
         }
         understanding = u
     }
-    LaunchedEffect(bitmap, presets) {
-        if (presets.isEmpty()) { recommendations = emptyList(); return@LaunchedEffect }
-        recommendations = withContext(Dispatchers.Default) {
-            AutoEnhance.analyse(bitmap)?.let { PresetRecommender.rank(it, presets) } ?: emptyList()
-        }
-    }
-    // Fast single-pass preview hint only. The expensive render→verify loop is
-    // deliberately deferred to the button tap so slider dragging never stalls.
-    LaunchedEffect(bitmap, currentAdjustments, understanding) {
-        val pair = withContext(Dispatchers.Default) {
+    // 1.6.98 提速：把「预设推荐」与「一键优化提示」合并到同一次 analyse。
+    // 旧实现是两个独立 LaunchedEffect 各自对 bitmap（2048 预览）跑一遍
+    // AutoEnhance.analyse —— 每次预览重渲染、每次调节都会白跑一次全尺寸遍历。
+    // 现在统计只算一次，推荐与提示共用；昂贵的 render→verify 闭环仍只在按钮
+    // 点击时执行，滑块拖动不会卡顿。输出与合并前逐项一致。
+    LaunchedEffect(bitmap, presets, currentAdjustments, understanding) {
+        val result = withContext(Dispatchers.Default) {
             val stats = AutoEnhance.analyse(bitmap)
-            stats?.let { s ->
+            if (stats == null) {
+                Triple<ImageStats?, AutoEnhanceResult?, List<PresetRecommendation>>(null, null, emptyList())
+            } else {
                 // 与一键优化按钮共用同一套内容感知增强 + 同一次照片理解，
                 // 保证「建议优化」的提示与按钮实际结果一致。
                 val u = understanding ?: PhotoUnderstanding.UNKNOWN
-                val seed = AutoEnhance.suggestZoned(bitmap, s, currentAdjustments)
-                s to AutoEnhance.enrichOneTap(
-                    seed, s, currentAdjustments,
+                val seed = AutoEnhance.suggestZoned(bitmap, stats, currentAdjustments)
+                val enriched = AutoEnhance.enrichOneTap(
+                    seed, stats, currentAdjustments,
                     personEvidence = if (u.beautyAllowed) u.person else null,
                     scene = u.scene
                 )
+                val picks = if (presets.isEmpty()) emptyList()
+                    else PresetRecommender.rank(stats, presets)
+                Triple(stats, enriched, picks)
             }
         }
-        if (pair != null) {
-            data = pair.first
-            optimised = pair.second
-        }
+        data = result.first
+        optimised = result.second
+        recommendations = result.third
     }
 
     val shape = RoundedCornerShape(16.dp)

@@ -158,6 +158,36 @@ class OnDeviceUnderstandingTest {
         assertFalse(PhotoUnderstanding.UNKNOWN.beautyAllowed)
     }
 
+    /**
+     * 1.6.98 提速：风景/美食/夜景/文档这类「场景已禁止美颜」的照片，人脸与
+     * 人体两路推理结果永不会被使用，应被短路跳过（face/person 记为 null），
+     * 但 beautyAllowed 必须仍为 false —— 提速对结论零影响。
+     */
+    @Test
+    fun blocksBeautySceneSkipsFaceAndPersonInference() {
+        val dummy = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        val oldFace = PhotoUnderstandingEngine.faceDetector
+        val oldScene = PhotoUnderstandingEngine.sceneDetector
+        var faceCalls = 0
+        try {
+            PhotoUnderstandingEngine.faceDetector = FaceDetector {
+                faceCalls++
+                FaceEvidence(false, 0, 0f, "不该被调用")
+            }
+            PhotoUnderstandingEngine.sceneDetector = SceneDetector {
+                SceneClassMapper.classify(sceneScores(food)) // FOOD: blocksBeauty
+            }
+            val u = understandPhoto(dummy)
+            assertEquals("风景/美食场景应跳过人脸推理", 0, faceCalls)
+            assertEquals(null, u.face)
+            assertEquals(null, u.person)
+            assertFalse("仍必须禁止美颜", u.beautyAllowed)
+        } finally {
+            PhotoUnderstandingEngine.faceDetector = oldFace
+            PhotoUnderstandingEngine.sceneDetector = oldScene
+        }
+    }
+
     @Test
     fun engineCombinesRealFaceEvidenceWithPersonFallback() {
         val dummy = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
