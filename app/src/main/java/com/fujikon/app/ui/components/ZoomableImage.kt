@@ -38,6 +38,11 @@ import kotlin.math.min
 /**
  * Shows a bitmap with pinch-zoom and panning. Holding one finger still for
  * ~430 ms toggles the before/after comparison while the finger is down.
+ *
+ * 1.6.99：可选用 [onSingleTap] 接管单击（短按、未移动、未长按），用于打开
+ * 全屏查看器；一旦提供，预览区自带的双击缩放即让位给全屏层，避免「第一次
+ * 单击就进全屏、预览区双击缩放再无机会完成」的手势冲突。
+ * [enableCompare] 供全屏查看器关闭长按对比（全屏下无原图可比，也不应震动）。
  */
 @Composable
 fun ZoomableImage(
@@ -46,7 +51,11 @@ fun ZoomableImage(
     comparing: Boolean,
     onComparingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    resetKey: Any? = bitmap
+    resetKey: Any? = bitmap,
+    /** 单击（短按、未移动、未长按）回调；提供后预览区不再自行处理双击缩放。 */
+    onSingleTap: (() -> Unit)? = null,
+    /** 是否启用长按对比原图；全屏查看器传 false。 */
+    enableCompare: Boolean = true
 ) {
     val haptic = LocalHapticFeedback.current
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
@@ -80,14 +89,14 @@ fun ZoomableImage(
                         var maxPointers = 1
                         var longPressed = false
 
-                        val timer = launch {
+                        val timer = if (enableCompare) launch {
                             delay(430)
                             if (!moved && maxPointers == 1) {
                                 longPressed = true
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 onComparingChange(true)
                             }
-                        }
+                        } else null
 
                         try {
                             do {
@@ -126,24 +135,30 @@ fun ZoomableImage(
                                 }
                             } while (event.changes.any { it.pressed })
                         } finally {
-                            timer.cancel()
+                            timer?.cancel()
                             if (longPressed) onComparingChange(false)
                         }
 
                         val duration = System.currentTimeMillis() - downTime
                         if (!moved && maxPointers == 1 && duration < 300) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastTapTime < 320) {
-                                if (scale > 1.05f) {
-                                    scale = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    scale = 2.5f
-                                    offset = Offset.Zero
-                                }
+                            if (onSingleTap != null) {
+                                // 预览区单击进入全屏；双击/双指缩放交给全屏层处理。
+                                onSingleTap()
                                 lastTapTime = 0L
                             } else {
-                                lastTapTime = now
+                                val now = System.currentTimeMillis()
+                                if (now - lastTapTime < 320) {
+                                    if (scale > 1.05f) {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        scale = 2.5f
+                                        offset = Offset.Zero
+                                    }
+                                    lastTapTime = 0L
+                                } else {
+                                    lastTapTime = now
+                                }
                             }
                         }
                     }

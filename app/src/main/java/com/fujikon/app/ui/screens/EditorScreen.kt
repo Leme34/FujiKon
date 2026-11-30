@@ -131,6 +131,7 @@ import com.fujikon.app.ui.components.EditorTool
 import com.fujikon.app.ui.components.EditorToolAppearance
 import com.fujikon.app.ui.components.EditorToolsRow
 import com.fujikon.app.ui.components.EditorTopBarTitle
+import com.fujikon.app.ui.components.FullScreenImageViewer
 import com.fujikon.app.ui.components.EditorSwipeHintCard
 import com.fujikon.app.ui.components.shouldShowSwipeHint
 
@@ -164,6 +165,8 @@ fun EditorScreen(
     var showHistory by remember { mutableStateOf(false) }
     var showAiDialog by remember { mutableStateOf(false) }
     var showMaskEditor by remember { mutableStateOf(false) }
+    // 1.6.99：单击预览图全屏查看成片（全屏层内支持双击/双指缩放）。
+    var showFullScreen by remember { mutableStateOf(false) }
     // Adjustments snapshot taken when the full-screen mask editor opens, so a
     // cancel can roll every staged preview back to the pre-editor state.
     var maskEditorInitial by remember { mutableStateOf(com.fujikon.app.data.EditAdjustments.Neutral) }
@@ -476,7 +479,9 @@ fun EditorScreen(
                             if (active) viewModel.markCompareHintSeen()
                         },
                         modifier = Modifier.fillMaxSize(),
-                        resetKey = state.currentPhoto?.uri ?: state.index
+                        resetKey = state.currentPhoto?.uri ?: state.index,
+                        // 1.6.99：单击预览图进入全屏查看；长按对比与双指缩放仍保留在本层。
+                        onSingleTap = { if (!exporting) showFullScreen = true }
                     )
                 } else if (state.error != null) {
                     Column(
@@ -594,7 +599,7 @@ fun EditorScreen(
                             )
                             Spacer(Modifier.width(7.dp))
                             Text(
-                                "长按图片 · 对比原图   ·   双指缩放",
+                                "单击全屏 · 长按对比   ·   双指缩放",
                                 color = TextPrimary,
                                 style = MaterialTheme.typography.labelSmall
                             )
@@ -639,6 +644,16 @@ fun EditorScreen(
                 }
             }
         }
+    }
+
+    // 1.6.99：单击预览图进入的全屏查看器。Dialog 独立窗口覆盖整个编辑器；
+    // 关闭只改本地 UI 状态，不触碰编辑数据，返回后停在编辑页原样。
+    val fullScreenBitmap = state.rendered
+    if (showFullScreen && fullScreenBitmap != null) {
+        FullScreenImageViewer(
+            bitmap = fullScreenBitmap,
+            onDismiss = { showFullScreen = false }
+        )
     }
 
     // Masking is a standalone FULL-SCREEN page rendered INSIDE the main tree,

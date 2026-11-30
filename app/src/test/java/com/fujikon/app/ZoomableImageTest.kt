@@ -62,4 +62,57 @@ class ZoomableImageTest {
         rule.waitUntil(3_000) { !comparing }
         assertFalse("releasing should return to the rendered image", comparing)
     }
+
+    @Test
+    fun singleTapInvokesCallback() {
+        val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+        var taps = 0
+
+        rule.setContent {
+            ZoomableImage(
+                bitmap = bitmap,
+                original = null,
+                comparing = false,
+                onComparingChange = {},
+                modifier = Modifier
+                    .size(180.dp)
+                    .testTag("zoom"),
+                onSingleTap = { taps++ }
+            )
+        }
+
+        rule.onNodeWithTag("zoom").performTouchInput { down(center); up() }
+        rule.waitForIdle()
+        assertTrue("a short single tap should fire the full-screen callback", taps == 1)
+    }
+
+    @Test
+    fun compareDisabledSkipsLongPress() {
+        val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+        var compareCalls = 0
+
+        rule.setContent {
+            ZoomableImage(
+                bitmap = bitmap,
+                original = bitmap,
+                comparing = false,
+                onComparingChange = { compareCalls++ },
+                modifier = Modifier
+                    .size(180.dp)
+                    .testTag("zoom"),
+                enableCompare = false
+            )
+        }
+
+        rule.onNodeWithTag("zoom").performTouchInput { down(center) }
+        // 超过长按阈值（430ms），确认对比回调从未被触发。
+        Thread.sleep(600)
+        rule.onNodeWithTag("zoom").performTouchInput { up() }
+        rule.waitForIdle()
+        assertTrue("full-screen viewer must not trigger long-press compare", compareCalls == 0)
+    }
 }

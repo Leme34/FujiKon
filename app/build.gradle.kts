@@ -12,8 +12,8 @@ android {
         applicationId = "com.fujikon.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 105
-        versionName = "1.6.98"
+        versionCode = 106
+        versionName = "1.6.99"
         vectorDrawables { useSupportLibrary = true }
     }
 
