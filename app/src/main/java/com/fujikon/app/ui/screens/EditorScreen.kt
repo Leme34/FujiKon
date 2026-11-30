@@ -652,6 +652,8 @@ fun EditorScreen(
     if (showFullScreen && fullScreenBitmap != null) {
         FullScreenImageViewer(
             bitmap = fullScreenBitmap,
+            // 1.6.101：全屏长按对比需要原图数据源。
+            original = state.original,
             onDismiss = { showFullScreen = false }
         )
     }

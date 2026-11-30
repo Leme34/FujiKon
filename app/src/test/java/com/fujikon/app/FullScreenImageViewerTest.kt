@@ -72,4 +72,26 @@ class FullScreenImageViewerTest {
         rule.waitUntil(3_000) { dismissed == 1 }
         assertEquals("single tap on picture should dismiss the viewer", 1, dismissed)
     }
+
+    @Test
+    fun longPressShowsOriginalInFullScreen() {
+        var comparing: Boolean? = null
+        rule.setContent {
+            FullScreenImageViewer(
+                bitmap = sampleBitmap(),
+                original = sampleBitmap(),
+                onDismiss = {},
+                onComparingChange = { comparing = it }
+            )
+        }
+
+        // 长按超过阈值应进入对比状态，松手后退出。
+        rule.onNodeWithTag("fullscreen_preview").performTouchInput { down(center) }
+        rule.waitUntil(3_000) { comparing == true }
+        assertEquals("long press in full-screen should show the original", true, comparing)
+
+        rule.onNodeWithTag("fullscreen_preview").performTouchInput { up() }
+        rule.waitUntil(3_000) { comparing == false }
+        assertEquals("release should return to the rendered image", false, comparing)
+    }
 }
