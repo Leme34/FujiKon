@@ -387,6 +387,161 @@ object QualityOperators {
         }
     }
 
+    /**
+     * 氛围感柔光的高光光晕（halation / bloom）强度曲线（纯函数，便于单测）。
+     *
+     * [luma] 为 0..1 亮度。返回该像素对光晕的贡献权重：亮度低于 [threshold]
+     * 的像素完全不参与（0），超过后平滑上升到 1。这样光晕只从亮部「长出来」，
+     * 暗部/中间调不受影响，避免整帧发灰。
+     */
+    fun glowWeight(luma: Float, threshold: Float = 0.62f): Float =
+        smoothstep(threshold, 1f, luma)
+
+    /**
+     * 氛围感柔光的高光光晕扩散：把高光提取成一张低分辨率亮度图，做两次
+     * 可分离盒模糊得到柔和扩散，再用 screen 方式叠回原图。因为 3D LUT 只能
+     * 逐像素映射、无法让亮部的光「晕开」到周围，这一步是柔光质感的关键。
+     *
+     * 实现要点（保证速度 + 与并行/串行等价）：
+     *  - 整帧只读快照 [snapshot] 用于提取高光，模糊基于独立的低分辨率网格，
+     *    因此可按行并行叠回而不读到其它行「正在写」的像素；
+     *  - 降采样步长 [step]（默认 4）让模糊成本降到 1/16，20M 大图也在毫秒级；
+     *  - [amount] 0..100，0 时早退、完全不改变画面。
+     *
+     * @param out 目标像素数组（就地叠加光晕）
+     * @param snapshot 模糊前的整帧只读像素快照（可与 out 同引用之外另存）
+     */
+    fun applySoftGlow(
+        out: IntArray, width: Int, height: Int,
+        amount: Float, snapshot: IntArray, job: Job?,
+        fromRow: Int = 0, toRow: Int = height,
+        threshold: Float = 0.62f
+    ) {
+        val strength = (amount / 100f).coerceIn(0f, 1f)
+        if (strength <= 0.001f || width < 2 || height < 2) return
+        checkCancelled(job)
+
+        val step = 4
+        val gw = (width + step - 1) / step
+        val gh = (height + step - 1) / step
+        // 1) 提取高光到低分辨率网格（保留色相，权重随亮度上升）。
+        val bright = FloatArray(gw * gh * 3)
+        for (gy in 0 until gh) {
+            val sy = min(gy * step + step / 2, height - 1)
+            var base = sy * width
+            for (gx in 0 until gw) {
+                val sx = min(gx * step + step / 2, width - 1)
+                val c = snapshot[base + sx]
+                var r = (c shr 16) and 0xFF
+                var g = (c shr 8) and 0xFF
+                var b = c and 0xFF
+                val luma = (r * 0.299f + g * 0.587f + b * 0.114f) / 255f
+                val w = glowWeight(luma, threshold)
+                if (w > 0f) {
+                    val k = gy * gw + gx
+                    bright[k * 3] = r * w
+                    bright[k * 3 + 1] = g * w
+                    bright[k * 3 + 2] = b * w
+                }
+            }
+        }
+        checkCancelled(job)
+
+        // 2) 可分离盒模糊（水平 + 垂直，两次≈三角核，半径随图尺寸自适应）。
+        val radius = max(2, min(gw, gh) / 24)
+        val tmp = FloatArray(bright.size)
+        val blurred = FloatArray(bright.size)
+        boxBlurH(bright, tmp, gw, gh, radius, job)
+        boxBlurV(tmp, blurred, gw, gh, radius, job)
+
+        // 3) screen 叠回（按行并行；只读 blurred 网格，天然无跨行依赖）。
+        val gain = strength * 0.72f
+        for (y in fromRow until toRow) {
+            if ((y and 0x0F) == 0) checkCancelled(job)
+            val gy = min(y / step, gh - 1)
+            val fy = (y - gy * step).toFloat() / step
+            val gy2 = min(gy + 1, gh - 1)
+            var i = y * width
+            for (x in 0 until width) {
+                val gx = min(x / step, gw - 1)
+                val fx = (x - gx * step).toFloat() / step
+                val gx2 = min(gx + 1, gw - 1)
+                // 双线性采样低分辨率光晕。四角索引只算一次，三通道共用。
+                val i00 = (gy * gw + gx) * 3
+                val i10 = (gy * gw + gx2) * 3
+                val i01 = (gy2 * gw + gx) * 3
+                val i11 = (gy2 * gw + gx2) * 3
+                val c = out[i]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val a00 = blurred[i00]; val a10 = blurred[i10]
+                val a01 = blurred[i01]; val a11 = blurred[i11]
+                val top0 = a00 + (a10 - a00) * fx
+                val bot0 = a01 + (a11 - a01) * fx
+                val gr = (top0 + (bot0 - top0) * fy) * gain
+                val a00g = blurred[i00 + 1]; val a10g = blurred[i10 + 1]
+                val a01g = blurred[i01 + 1]; val a11g = blurred[i11 + 1]
+                val top1 = a00g + (a10g - a00g) * fx
+                val bot1 = a01g + (a11g - a01g) * fx
+                val gg = (top1 + (bot1 - top1) * fy) * gain
+                val a00b = blurred[i00 + 2]; val a10b = blurred[i10 + 2]
+                val a01b = blurred[i01 + 2]; val a11b = blurred[i11 + 2]
+                val top2 = a00b + (a10b - a00b) * fx
+                val bot2 = a01b + (a11b - a01b) * fx
+                val gb = (top2 + (bot2 - top2) * fy) * gain
+                // screen: 1-(1-a)(1-b)，亮部更亮但不溢出，暗部几乎不变。
+                val nr = 255f - (255f - r) * (255f - gr) / 255f
+                val ng = 255f - (255f - g) * (255f - gg) / 255f
+                val nb = 255f - (255f - b) * (255f - gb) / 255f
+                out[i] = pack(nr, ng, nb)
+                i++
+            }
+        }
+    }
+
+    /** 水平盒模糊（可分离第一步）。 */
+    private fun boxBlurH(
+        src: FloatArray, dst: FloatArray,
+        w: Int, h: Int, radius: Int, job: Job?
+    ) {
+        val win = radius * 2 + 1
+        for (y in 0 until h) {
+            if ((y and 0x1F) == 0) checkCancelled(job)
+            val row = y * w
+            for (ch in 0 until 3) {
+                var sum = 0f
+                for (k in -radius..radius) sum += src[(row + min(max(k, 0), w - 1)) * 3 + ch]
+                for (x in 0 until w) {
+                    dst[(row + x) * 3 + ch] = sum / win
+                    val outIdx = row + min(max(x - radius, 0), w - 1)
+                    val inIdx = row + min(max(x + radius + 1, 0), w - 1)
+                    sum += src[inIdx * 3 + ch] - src[outIdx * 3 + ch]
+                }
+            }
+        }
+    }
+
+    /** 垂直盒模糊（可分离第二步）。 */
+    private fun boxBlurV(
+        src: FloatArray, dst: FloatArray,
+        w: Int, h: Int, radius: Int, job: Job?
+    ) {
+        val win = radius * 2 + 1
+        for (x in 0 until w) {
+            for (ch in 0 until 3) {
+                var sum = 0f
+                for (k in -radius..radius) sum += src[(min(max(k, 0), h - 1) * w + x) * 3 + ch]
+                for (y in 0 until h) {
+                    dst[(y * w + x) * 3 + ch] = sum / win
+                    val outIdx = min(max(y - radius, 0), h - 1) * w + x
+                    val inIdx = min(max(y + radius + 1, 0), h - 1) * w + x
+                    sum += src[inIdx * 3 + ch] - src[outIdx * 3 + ch]
+                }
+            }
+        }
+    }
+
     private fun hashNoise(x: Int, y: Int): Float {
         var h = x * 374761393 + y * 668265263
         h = (h xor (h ushr 13)) * 1274126177

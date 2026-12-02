@@ -32,14 +32,17 @@ object DazzFilmLut {
     const val LOOK_OFM_R = 4
     /** 胶片直闪人像：径向闪光 + 清透浓郁富士色彩（青绿阴影/干净高光/高饱和）、肤色通透不泛红（1.6.73，1.6.80 清晰度修正）。 */
     const val LOOK_FLASH_PORTRAIT = 5
+    /** 氛围感柔光（1.6.102）：暖黄高光 + 抬黑低对比空气感 + 青绿阴影 + 肤色通透。光晕扩散由 softGlow 空间算子提供。 */
+    const val LOOK_SOFT_GLOW = 6
 
-    private val cache = arrayOfNulls<FloatArray>(LOOK_FLASH_PORTRAIT + 1)
-    private val samplers = arrayOfNulls<Sampler>(LOOK_FLASH_PORTRAIT + 1)
+    private val maxLook = LOOK_SOFT_GLOW
+    private val cache = arrayOfNulls<FloatArray>(maxLook + 1)
+    private val samplers = arrayOfNulls<Sampler>(maxLook + 1)
 
     /** 返回对应 look 的 LUT；look 非法或无 LUT 时返回 null。线程安全（读多写少的幂等缓存）。 */
     @Synchronized
     fun get(look: Int): FloatArray? {
-        if (look <= LOOK_NONE || look > LOOK_FLASH_PORTRAIT) return null
+        if (look <= LOOK_NONE || look > maxLook) return null
         return cache[look] ?: build(look).also { cache[look] = it }
     }
 
@@ -52,7 +55,7 @@ object DazzFilmLut {
      */
     @Synchronized
     fun sampler(look: Int): Sampler? {
-        if (look <= LOOK_NONE || look > LOOK_FLASH_PORTRAIT) return null
+        if (look <= LOOK_NONE || look > maxLook) return null
         val lut = get(look) ?: return null
         return samplers[look] ?: Sampler(lut).also { samplers[look] = it }
     }
@@ -275,12 +278,49 @@ object DazzFilmLut {
         whiteNeutral = 0.75f
     )
 
+    /**
+     * 氛围感柔光（1.6.102）：按 5 张窗边侧逆光暖调人像样片的色彩指纹拟合。
+     *
+     * 样片实测（5 张均值方向）：
+     *  - 阴影占比高（s4 达 62%）、但暗部不死黑（阴影 RGB 约 18~34，非纯黑），
+     *    说明「抬黑 + 低对比」，空气感而非死沉；
+     *  - 高光偏暖黄：高光 R-B +6~+31、G-B +3~+23，白物近白但不惨白；
+     *  - 中间调暖黄绿：R-B +7~+43、G-B +12~+25；
+     *  - 红唇/肤色通透突出，肤色不能被青绿影调染脏。
+     *
+     * 因此本 look：tone 抬黑（黑位 0.030）+ 高光回收（白位 0.955）+ 中段略压，
+     * 形成柔光特有的低对比过渡；高光加暖黄（R+ G+ B-）、阴影加极轻青绿做分离，
+     * 全局轻微暖黄（gcast），肤色强保护 + 提亮增粉嫩保持通透。饱和略降（0.82）
+     * 带出柔和氛围，但不像 OFM 那样寡淡。光晕扩散不在此 LUT 内，由渲染管线的
+     * softGlow 空间算子在 LUT 之后叠加。
+     */
+    private val SOFT_GLOW = Spec(
+        // 抬黑 0.030 / 高光回收 0.955 / 中段轻压：低对比柔和过渡，暗部不死黑、
+        // 高光不死白，对应样片「空气感 + 近白高光但保留层次」。
+        tone = floatArrayOf(
+            0f, 0.030f,
+            0.12f, 0.118f, 0.30f, 0.288f, 0.50f, 0.478f,
+            0.72f, 0.712f, 0.88f, 0.898f, 1f, 0.955f
+        ),
+        s0 = 0.24f, s1 = 0.66f, h0 = 0.52f, h1 = 0.92f,
+        // 阴影极轻青绿（把暗环境往通透拉）、高光暖黄（R+ G+ B-），分离克制。
+        shadow = floatArrayOf(-0.016f, 0.014f, 0.030f),
+        mid = floatArrayOf(0.004f, 0.006f, 0f),
+        high = floatArrayOf(0.040f, 0.026f, -0.022f),
+        // 全局轻微暖黄；肤色强保护，远离青绿污染；饱和略降带柔和氛围。
+        skinProtect = 0.95f, skinLift = 0.050f, sat = 0.82f, skinSatDelta = 0.03f,
+        hprot = 0.86f, gcast = floatArrayOf(0.016f, 0.018f, -0.008f), redBoost = 0f,
+        // 肤色提亮中性偏粉嫩（保唇色通透，不泛青不泛黄）。
+        liftRGB = floatArrayOf(0.55f, 0.20f, 0.25f)
+    )
+
     private fun specOf(look: Int): Spec = when (look) {
         LOOK_FXN_R -> FXN_R
         LOOK_CLASSIC_U -> CLASSIC_U
         LOOK_NOSTALGIC_NEG -> NOSTALGIC_NEG
         LOOK_OFM_R -> OFM_R
         LOOK_FLASH_PORTRAIT -> FLASH_PORTRAIT
+        LOOK_SOFT_GLOW -> SOFT_GLOW
         else -> FXN_R
     }
 

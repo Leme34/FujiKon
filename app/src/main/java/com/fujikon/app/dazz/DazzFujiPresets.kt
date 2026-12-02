@@ -30,6 +30,11 @@ import com.fujikon.app.ncp.PictureControlFormat
  * 暖奶油高光、肤色强保护且暖粉通透，叠加轻暗角与颗粒还原直闪质感。同样烘成
  * 33³ 3D LUT。
  *
+ * 1.6.102 新增氛围感柔光 Soft Glow：暖黄高光、抬黑低对比空气感、青绿阴影、
+ * 肤色通透的 33³ 3D LUT，叠加一个高光光晕扩散空间算子（softGlow）——3D LUT
+ * 无法让亮部的光晕开到周围，这一步是柔光质感的关键。指纹来自 5 张窗边侧逆光
+ * 暖调人像样片的量化分析。
+ *
  * 诚实边界：没有原图—成片配对，无法逐像素反推 Dazz 的内部 LUT；这里复刻的是
  * 样张呈现的风格指纹 + 富士公开色彩科学，属风格接近而非像素级移植。
  */
@@ -101,6 +106,8 @@ object DazzFujiPresets {
         val vignette: Float = 0f,
         /** 全局径向闪光照明强度（0..100），仅直闪人像使用。 */
         val flash: Float = 0f,
+        /** 高光光晕扩散强度（0..100），仅柔光氛围使用；3D LUT 之外的空间算子。 */
+        val softGlow: Float = 0f,
         /** 该配方要使用的 contentHash（非 null 时触发老用户原地升级）。 */
         val hashOverride: String? = null
     )
@@ -145,6 +152,14 @@ object DazzFujiPresets {
             vignette = 10f,
             flash = 72f,
             hashOverride = FLASH_HASH_V6
+        ),
+        Spec(
+            slug = "soft_glow_ambience",
+            name = "柔光 · 氛围感",
+            description = "窗边侧逆光的暖调氛围柔光：暖黄高光柔和晕开、暗部抬黑不死黑、低对比空气感，肤色通透粉嫩、红唇突出，绿植与背景带一丝青绿。光晕从亮部向四周扩散，还原阳光洒落的朦胧柔光质感。适合逆光人像、室内窗光与鲜花静物。",
+            filmLook = DazzFilmLut.LOOK_SOFT_GLOW,
+            grain = 6f,
+            softGlow = 62f
         )
     )
 
@@ -177,7 +192,9 @@ object DazzFujiPresets {
         ).copy(
             name = name,
             filmLook = filmLook,
-            adjustments = EditAdjustments(grain = grain, vignette = vignette, flash = flash)
+            adjustments = EditAdjustments(
+                grain = grain, vignette = vignette, flash = flash, softGlow = softGlow
+            )
         )
     }
 }

@@ -64,6 +64,13 @@ data class EditAdjustments(
      * 主体识别，因此对任意照片都稳定生效、无推理开销。值越大中心越亮、边缘越暗。
      */
     val flash: Float = 0f,
+    /**
+     * 氛围感柔光的高光光晕强度（0..100，默认 0 = 关闭）。把画面高光提取后
+     * 做宽半径扩散再用 screen 方式叠回，形成「亮部向周围晕开、暗部不受影响」
+     * 的柔光/辉光（halation/bloom）质感。3D LUT 只能逐像素映射，做不出这种
+     * 空间扩散，故单列为独立算子。仅柔光预设启用，其余预设为 0，行为不变。
+     */
+    val softGlow: Float = 0f,
     /** Point Color / zone-scoped adjustments. */
     val pointColor: PointColor = PointColor.Neutral,
     /** Zone-scoped adjustments (control point / linear / radial / brush). */
@@ -103,6 +110,7 @@ data class EditAdjustments(
         grain = grain.coerceIn(0f, TONE_RANGE),
         vignette = vignette.coerceIn(-TONE_RANGE, TONE_RANGE),
         flash = flash.coerceIn(0f, TONE_RANGE),
+        softGlow = softGlow.coerceIn(0f, TONE_RANGE),
         pointColor = pointColor.normalized(),
         local = local.normalized(),
         presetStrength = presetStrength.coerceIn(0f, 100f)
@@ -132,6 +140,7 @@ data class EditAdjustments(
             grain <= tolerance &&
             abs(vignette) <= tolerance &&
             flash <= tolerance &&
+            softGlow <= tolerance &&
             pointColor.isNeutral(tolerance) &&
             local.isNeutral() &&
             presetStrength >= 100f - tolerance
@@ -161,6 +170,8 @@ data class EditAdjustments(
         put("grain", grain.toDouble())
         put("vignette", vignette.toDouble())
         put("flash", flash.toDouble())
+        // 旧版本忽略该键；为 0 时不写入，保持与旧版 JSON 形状一致。
+        if (softGlow > 0f) put("softGlow", softGlow.toDouble())
         put("pointColor", pointColor.toJson())
         put("local", local.toJson())
         put("presetStrength", presetStrength.toDouble())
@@ -199,6 +210,7 @@ data class EditAdjustments(
                 grain = json.optDouble("grain", 0.0).toFloat(),
                 vignette = json.optDouble("vignette", 0.0).toFloat(),
                 flash = json.optDouble("flash", 0.0).toFloat(),
+                softGlow = json.optDouble("softGlow", 0.0).toFloat(),
                 pointColor = PointColor.fromJson(json.optJSONObject("pointColor")),
                 local = LocalAdjustments.fromJson(json.optJSONObject("local")),
                 // Older app versions ignore this key; default keeps the full look.

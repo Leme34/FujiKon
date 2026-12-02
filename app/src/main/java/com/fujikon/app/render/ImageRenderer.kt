@@ -128,6 +128,18 @@ open class ImageRenderer {
             }
         }
 
+        // 1.6.102 氛围感柔光：高光光晕扩散。基于当前整帧快照提取高光并模糊，
+        // 再按行并行 screen 叠回。快照保证各行的光晕来源一致（并行/串行等价）。
+        // 仅柔光预设（softGlow>0）进入，其余预设零开销。
+        if (adjustments.softGlow > 0.001f) {
+            val glowSnapshot = pixels.copyOf()
+            parallelRows(height) { from, to ->
+                QualityOperators.applySoftGlow(
+                    pixels, width, height, adjustments.softGlow, glowSnapshot, job, from, to
+                )
+            }
+        }
+
         // Colour / zone / finishing operators. All keep float precision until
         // their single final write, so stacking layers cannot cause banding.
         // 这些算子对每个像素只读自身、只写自身（pointColor / grain /
