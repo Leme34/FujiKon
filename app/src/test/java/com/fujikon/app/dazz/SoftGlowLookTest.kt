@@ -5,9 +5,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 氛围感柔光（1.6.102）指纹回归：按 5 张窗边侧逆光暖调人像样片的量化特征，
- * 断言新 3D LUT 落在「暖黄高光 + 抬黑低对比 + 暖调肤色保护」方向，防止后续
- * 调参把它做回青冷 / 洋红 / 灰蒙蒙。
+ * 氛围感柔光（1.6.102 建立、1.6.103 按新增 3 张样片修订）指纹回归：按 8 张
+ * 窗边侧逆光暖调人像样片的量化特征，断言新 3D LUT 落在「暖棕阴影 + 青绿中间调
+ * + 暖黄高光 + 抬黑低对比 + 暖调肤色保护」方向，防止后续调参把它做回青冷 /
+ * 洋红 / 灰蒙蒙，尤其防止 1.6.102 旧版「阴影推向青蓝」的方向错误复发。
  */
 class SoftGlowLookTest {
 
@@ -42,6 +43,31 @@ class SoftGlowLookTest {
         val out = sample(5, 5, 5)
         assertTrue("黑位应抬黑（输出=${out[0]}）", out[0] >= 6)
         assertTrue("抬黑应克制，不能变灰雾（输出=${out[0]}）", out[0] <= 24)
+    }
+
+    @Test
+    fun shadowsAreWarmBrownNotCyan() {
+        // 1.6.103 关键修正：8 张样片阴影 R-B 全为正 +6~+10（暖灰棕），
+        // 1.6.102 旧版把中性暗部推向青蓝（B 最高）是方向错误。用一个中性暗色
+        // 检验：柔光后红应不低于蓝，绝不能出现 B>R 的青蓝阴影。
+        val out = sample(40, 38, 36)
+        assertTrue(
+            "阴影应暖棕而非青蓝：R>=B（R=${out[0]} B=${out[2]}）",
+            out[0] >= out[2]
+        )
+        val rb = out[0] - out[2]
+        assertTrue("阴影暖棕幅度应克制（R-B=$rb）", rb in 0..30)
+    }
+
+    @Test
+    fun midtonesCarryGreenTealSeparation() {
+        // 样片中间调 G-B +5~+25（新 n2 +17、n3 +16），非肤色区域应有青绿分离，
+        // 1.6.102 旧版 mid 近中性。用一个低饱和中性中间调检验绿高于蓝。
+        val out = sample(110, 108, 106)
+        assertTrue(
+            "中间调应青绿分离：G>B（G=${out[1]} B=${out[2]}）",
+            out[1] >= out[2]
+        )
     }
 
     @Test
