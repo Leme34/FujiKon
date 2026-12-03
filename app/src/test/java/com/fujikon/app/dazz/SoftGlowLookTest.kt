@@ -1,5 +1,6 @@
 package com.fujikon.app.dazz
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -76,6 +77,17 @@ class SoftGlowLookTest {
             kotlin.math.abs(out[2] - skin[2])
         )
         assertTrue("肤色不应被大改（shift=$maxShift）", maxShift <= 26)
+    }
+
+    @Test
+    fun fitValuesAreBitExactWithPythonCalibration() {
+        // 1.6.105：Python least_squares 拟合器逐位复现了 Kotlin 的 build+sampleCore，
+        // 用这几个锚点锁住「Python 标定的参数 == Kotlin 实际渲染结果」，防止漂移。
+        // 期望值来自 sgfit2/lut.py 对最终 Spec 的 sample() 输出。
+        assertArrayEquals(intArrayOf(54, 57, 48), sample(60, 60, 60))
+        assertArrayEquals(intArrayOf(187, 172, 158), sample(180, 178, 176))
+        assertArrayEquals(intArrayOf(138, 129, 115), sample(130, 128, 126))
+        assertArrayEquals(intArrayOf(213, 165, 130), sample(205, 168, 140))
     }
 
     @Test
