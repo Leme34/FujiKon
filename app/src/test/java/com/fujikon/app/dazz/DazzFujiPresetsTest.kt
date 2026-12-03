@@ -68,7 +68,9 @@ class DazzFujiPresetsTest {
                 assertEquals("其余 look 不应带闪光照明", 0f, a.flash)
             }
             if (p.filmLook == DazzFilmLut.LOOK_SOFT_GLOW) {
-                assertTrue("柔光应带高光光晕扩散", a.softGlow in 20f..100f)
+                // 1.6.104：抖音柔光配对帧实测几乎无局部扩散，光晕从 62 降到 8，
+                // 只保留极轻柔化（0 之外、20 以下）。
+                assertTrue("柔光应只带极轻光晕", a.softGlow in 1f..20f)
             } else {
                 assertEquals("其余 look 不应带光晕扩散", 0f, a.softGlow)
             }

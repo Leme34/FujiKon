@@ -5,10 +5,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 氛围感柔光（1.6.102 建立、1.6.103 按新增 3 张样片修订）指纹回归：按 8 张
- * 窗边侧逆光暖调人像样片的量化特征，断言新 3D LUT 落在「暖棕阴影 + 青绿中间调
- * + 暖黄高光 + 抬黑低对比 + 暖调肤色保护」方向，防止后续调参把它做回青冷 /
- * 洋红 / 灰蒙蒙，尤其防止 1.6.102 旧版「阴影推向青蓝」的方向错误复发。
+ * 氛围感柔光（1.6.102 建立、1.6.104 按抖音柔光配对视频重做）指纹回归：
+ *
+ * 1.6.104 用「原片 21430.mp4 — 抖音柔光成片 41399.mp4」配对帧逐像素反推
+ * （15 对、222 万像素、相位相关配准）重新拟合 SOFT_GLOW 3D LUT。与 1.6.102~103
+ * 的人像样片指纹方向不同：抖音这版是「压暗暗部增对比 + 暗部青绿冷调 + 中间调压蓝
+ * + 高光暖黄 + 饱和度略增」，且几乎无光晕扩散。RMSE 从无滤镜基线 20.32 降到 12.38。
+ *
+ * 这些断言锁住反推出的方向，防止后续调参把它做回抬黑空气感 / 洋红 / 死灰。
  */
 class SoftGlowLookTest {
 
@@ -28,46 +32,36 @@ class SoftGlowLookTest {
     }
 
     @Test
+    fun shadowsArePressedDarkerNotLifted() {
+        // 1.6.104：抖音 tone 是增对比曲线——暗部压暗（luma 60→47、84→71），
+        // 与 1.6.102~103 的「抬黑 0.030」相反。中性暗色输出应比输入更暗。
+        val out = sample(60, 60, 60)
+        assertTrue("暗部应压暗而非抬黑（输入 60 → 输出 ${out[0]}）", out[0] < 58)
+        assertTrue("压暗应克制，不能死黑（输出 ${out[0]}）", out[0] >= 30)
+    }
+
+    @Test
+    fun shadowsLeanCoolGreenTeal() {
+        // 反推暗部 ΔRGB -16/+7/-8：压红、提绿、压蓝 → 中性暗部偏青绿冷调，
+        // 天空/水面更清透。这与 1.6.103「暖棕阴影」相反。
+        val out = sample(70, 72, 74)
+        assertTrue("暗部应偏青绿：G>=R（G=${out[1]} R=${out[0]}）", out[1] >= out[0])
+    }
+
+    @Test
     fun highlightsAreWarmYellowNotMagentaOrCyan() {
-        // 样片高光 R-B +6~+31、G-B +3~+23：暖黄（红、绿都高于蓝）。
-        val out = sample(235, 230, 225)
+        // 反推高光 ΔRGB +13/+1/-14：中性亮部 170→184/169/157，暖黄（红高于蓝）。
+        val out = sample(180, 178, 176)
         assertTrue("高光应偏暖黄：R>B（R=${out[0]} B=${out[2]}）", out[0] > out[2])
-        assertTrue("高光应偏暖黄：G>B（G=${out[1]} B=${out[2]}）", out[1] > out[2])
         val rb = out[0] - out[2]
-        assertTrue("高光暖黄幅度应克制（R-B=$rb）", rb in 3..45)
+        assertTrue("高光暖黄幅度应明显（R-B=$rb）", rb in 3..50)
     }
 
     @Test
-    fun blacksAreLiftedForAiryContrast() {
-        // 样片暗部不死黑：黑位抬到约 0.03（≈8/255），仍是低亮度而非灰雾。
-        val out = sample(5, 5, 5)
-        assertTrue("黑位应抬黑（输出=${out[0]}）", out[0] >= 6)
-        assertTrue("抬黑应克制，不能变灰雾（输出=${out[0]}）", out[0] <= 24)
-    }
-
-    @Test
-    fun shadowsAreWarmBrownNotCyan() {
-        // 1.6.103 关键修正：8 张样片阴影 R-B 全为正 +6~+10（暖灰棕），
-        // 1.6.102 旧版把中性暗部推向青蓝（B 最高）是方向错误。用一个中性暗色
-        // 检验：柔光后红应不低于蓝，绝不能出现 B>R 的青蓝阴影。
-        val out = sample(40, 38, 36)
-        assertTrue(
-            "阴影应暖棕而非青蓝：R>=B（R=${out[0]} B=${out[2]}）",
-            out[0] >= out[2]
-        )
-        val rb = out[0] - out[2]
-        assertTrue("阴影暖棕幅度应克制（R-B=$rb）", rb in 0..30)
-    }
-
-    @Test
-    fun midtonesCarryGreenTealSeparation() {
-        // 样片中间调 G-B +5~+25（新 n2 +17、n3 +16），非肤色区域应有青绿分离，
-        // 1.6.102 旧版 mid 近中性。用一个低饱和中性中间调检验绿高于蓝。
-        val out = sample(110, 108, 106)
-        assertTrue(
-            "中间调应青绿分离：G>B（G=${out[1]} B=${out[2]}）",
-            out[1] >= out[2]
-        )
+    fun midtonesLoseBlueForWarmth() {
+        // 反推中间调 ΔB 约 -18：以压蓝为主，整体转暖。
+        val out = sample(130, 128, 126)
+        assertTrue("中间调蓝应被压低（B=${out[2]} < 输入 126）", out[2] < 126)
     }
 
     @Test
