@@ -352,11 +352,23 @@ fun AdjustmentsSheet(
     val sheetHeight = (screenHeight * 0.56f).dp
     val pickHeight = (screenHeight * 0.44f).dp
 
-    val draftState = remember { mutableStateOf(initialAdjustments.normalized()) }
+    // 草稿用外部编辑状态作为 remember key：撤销 / 重做（jumpHistory 改写 host 的
+    // state.adjustments / toneCurveOverride）、应用预设、粘贴效果等任何外部编辑都会
+    // 重建草稿，让全部滑块（含预设强度、HSL、人像、滤镜）与曲线同步回退。
+    //
+    // 为什么 key 稳定不会打断拖动：滑块拖动期间只走 onFastPreview →
+    // setAdjustmentsFast，它明确不改 state.adjustments、不记历史，所以 initialAdjustments
+    // 在拖动过程中保持不变；松手 commit 后 host 值变为 draft 值，用相同值重建草稿，无感知。
+    val draftState = remember(initialAdjustments) {
+        mutableStateOf(initialAdjustments.normalized())
+    }
     var draft by draftState
-    val curveState = remember { mutableStateOf(initialToneCurve.normalizedPoints) }
+    val curveState = remember(initialToneCurve) {
+        mutableStateOf(initialToneCurve.normalizedPoints)
+    }
     var curveDraft by curveState
-    var curveDirty by remember { mutableStateOf(false) }
+    // 曲线被外部同步后，脏标记也要一并清除，否则关闭面板时会把旧曲线重新写回。
+    var curveDirty by remember(initialToneCurve) { mutableStateOf(false) }
     var tab by remember { mutableStateOf(AdjustTab.LIGHT) }
     var hslTarget by remember { mutableStateOf<HslTarget>(HslTarget.Band(0)) }
     var picking by remember { mutableStateOf(false) }
