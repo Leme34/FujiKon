@@ -963,7 +963,10 @@ fun EditorScreen(
             onDismissRequest = { showCrop = false },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = true
+                // 与全屏预览一致：让窗口铺满状态栏区域、内容 fillMaxSize 稳定撑满。
+                // 若为 true，窗口高度按 WRAP_CONTENT 计算，拖动照片时系统会重排窗口，
+                // 把顶部工具栏顶出屏幕（顶部菜单无法操作）。
+                decorFitsSystemWindows = false
             )
         ) {
             CropEditorOverlay(

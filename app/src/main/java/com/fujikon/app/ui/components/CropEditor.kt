@@ -17,12 +17,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -56,6 +59,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -167,11 +171,17 @@ fun CropEditorOverlay(
         )
     }
 
+    // 顶部菜单固定在状态栏下方：Dialog 用 decorFitsSystemWindows=false 铺满屏幕后，
+    // 由这里显式避让状态栏。菜单是 Column 的首个子节点、不参与 weight 分配，
+    // 因此拖动画布（Box weight=1f）时它始终钉在顶部，不会被推出屏幕。
     Surface(modifier = Modifier.fillMaxSize(), color = Ink) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    // 窗口铺满屏幕（decorFitsSystemWindows=false），显式避让状态栏，
+                    // 顶部菜单始终固定在可视区最上方，不随画布拖动而移动。
+                    .windowInsetsPadding(WindowInsets.statusBars)
                     .padding(horizontal = 6.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -282,9 +292,14 @@ private fun CropCanvas(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .testTag("crop_canvas")
                 .pointerInput(bitmap, rotation, freeResize) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        // 立即消费按下事件：防止垂直拖动被父级窗口识别为移动整体界面的手势，
+                        // 把顶部工具栏顶出屏幕。消费 down 不影响后续 calculatePan/calculateZoom
+                        // 对多指位置的计算（第二个手指的 down 仍会正常到达）。
+                        down.consume()
                         val areaWidth = size.width.toFloat()
                         val areaHeight = size.height.toFloat()
                         val frameW = currentFrameWidth.value
@@ -530,6 +545,8 @@ private fun StraightenDial(
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        // 同上：消费按下事件，避免拖动角度盘时手势冒泡到窗口。
+                        down.consume()
                         var lastX = down.position.x
                         do {
                             val event = awaitPointerEvent()
