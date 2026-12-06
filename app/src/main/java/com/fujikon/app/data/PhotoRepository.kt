@@ -43,18 +43,23 @@ class PhotoRepository(private val context: Context) {
         } else {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         }
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.DATE_TAKEN,
-            MediaStore.Images.Media.DATE_ADDED,
-            MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media.WIDTH,
-            MediaStore.Images.Media.HEIGHT,
-            MediaStore.Images.Media.MIME_TYPE,
-            MediaStore.Images.Media.SIZE
-        )
+        // IS_FAVORITE（API 30+）标记系统相册「收藏」。vivo/OPPO 等厂商的收藏是
+        // 跨文件夹的虚拟相册，照片本体仍在原 BUCKET，必须读这一列才能合成入口。
+        // 用 getColumnIndex 安全探测：老系统/不提供该列的厂商返回 -1，退化为false。
+        val favoriteColName = if (Build.VERSION.SDK_INT >= 30) "is_favorite" else null
+        val projection = buildList {
+            add(MediaStore.Images.Media._ID)
+            add(MediaStore.Images.Media.DISPLAY_NAME)
+            add(MediaStore.Images.Media.DATE_TAKEN)
+            add(MediaStore.Images.Media.DATE_ADDED)
+            add(MediaStore.Images.Media.BUCKET_ID)
+            add(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            add(MediaStore.Images.Media.WIDTH)
+            add(MediaStore.Images.Media.HEIGHT)
+            add(MediaStore.Images.Media.MIME_TYPE)
+            add(MediaStore.Images.Media.SIZE)
+            if (favoriteColName != null) add(favoriteColName)
+        }.toTypedArray()
         val selection = if (Build.VERSION.SDK_INT >= 30) {
             "${MediaStore.Images.Media.IS_TRASHED} = 0"
         } else null
@@ -73,6 +78,8 @@ class PhotoRepository(private val context: Context) {
                 val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
                 val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
                 val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                // getColumnIndex（非 OrThrow）：columns 缺失时返回 -1，安全降级。
+                val favoriteCol = favoriteColName?.let { cursor.getColumnIndex(it) } ?: -1
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
@@ -94,7 +101,10 @@ class PhotoRepository(private val context: Context) {
                             width = width,
                             height = height,
                             mimeType = mime,
-                            size = cursor.getLong(sizeCol)
+                            size = cursor.getLong(sizeCol),
+                            isFavorite = favoriteCol >= 0 && runCatching {
+                                cursor.getInt(favoriteCol) != 0
+                            }.getOrDefault(false)
                         )
                     )
                 }
@@ -163,8 +173,17 @@ class PhotoRepository(private val context: Context) {
 
     fun albums(photos: List<PhotoItem>): List<Album> {
         val grouped = photos.groupBy { it.bucketId }
-        return grouped.map { (id, items) ->
+        val folders = grouped.map { (id, items) ->
             Album(id = id, name = items.first().bucketName, count = items.size)
         }.sortedByDescending { it.count }
+
+        // vivo/OPPO 等厂商的「收藏」是跨文件夹的虚拟相册：照片本体仍在原 BUCKET，
+        // 仅靠 IS_FAVORITE 区分，无法被上面的 bucket 分组识别。这里额外合成一个
+        // 虚拟相册入口，收藏照片仍同时保留在原文件夹相册里（多归属）。
+        val favoriteCount = photos.count { it.isFavorite }
+        val favorites = if (favoriteCount > 0) {
+            listOf(Album(id = Album.FAVORITES_ID, name = "收藏", count = favoriteCount))
+        } else emptyList()
+        return favorites + folders
     }
 }

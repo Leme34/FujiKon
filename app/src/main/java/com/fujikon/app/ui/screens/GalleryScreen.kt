@@ -176,7 +176,13 @@ fun GalleryScreen(
     }
 
     val visible = remember(state.photos, albumFilter) {
-        if (albumFilter == null) state.photos else state.photos.filter { it.bucketId == albumFilter }
+        when {
+            albumFilter == null -> state.photos
+            // 「收藏」是跨文件夹虚拟相册：按 isFavorite 聚合，不能按 bucketId 过滤。
+            albumFilter == com.fujikon.app.data.Album.FAVORITES_ID ->
+                state.photos.filter { it.isFavorite }
+            else -> state.photos.filter { it.bucketId == albumFilter }
+        }
     }
     // 右侧日期快速定位轴：按可见照片的「具体某一天」生成刻度，拖动即滚动网格，
     // 松手吸附到当天第一张照片。
