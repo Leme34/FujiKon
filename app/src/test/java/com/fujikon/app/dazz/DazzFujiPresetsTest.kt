@@ -17,9 +17,9 @@ import org.robolectric.annotation.Config
  * Dazz 富士风格预置的参数不变量 + 3D LUT 正确性 + 渲染健全性。
  *
  * 针对用户反馈的两点做回归：
- *  ① 「效果相差无几」→ [allLooksAreDistinct] 断言六款 LUT 在代表性
- *     颜色上输出拉得开（青影/冷绿/暖琥珀/褪色浅黄/直闪高反差/柔光暖调方向不同）。
- *  ② 「皮肤太脏不够清透」→ [skinIsProtectedAcrossAllLooks] 断言肤色色样在六款
+ *  ① 「效果相差无几」→ [allLooksAreDistinct] 断言七款 LUT 在代表性
+ *     颜色上输出拉得开（青影/冷绿/暖琥珀/褪色浅黄/直闪高反差/柔光暖调/蓝调冷冽）。
+ *  ② 「皮肤太脏不够清透」→ [skinIsProtectedAcrossAllLooks] 断言肤色色样在七款
  *     下都几乎不被染色（RGB 偏移很小），而环境色仍被明显着色。
  * 另沿用「套用后仍可看」的渲染健全性，防止 3D LUT 出现此前 3D LUT 崩坏。
  */
@@ -35,12 +35,13 @@ class DazzFujiPresetsTest {
         "Nostalgic Neg · 怀旧负片",
         "OFM R · 理光负片",
         "Flash · 胶片直闪人像",
-        "柔光 · 氛围感"
+        "柔光 · 氛围感",
+        "蓝调 · 冬日人像"
     )
 
     @Test
     fun exposesExactlyFiveDazzLooksInOrder() {
-        assertEquals(6, presets.size)
+        assertEquals(7, presets.size)
         assertEquals(expectedNames, presets.map { it.name })
         assertTrue(presets.all { it.sourceName == DazzFujiPresets.SOURCE_NAME })
         assertTrue(presets.all { it.format == "NP3" })
@@ -49,7 +50,7 @@ class DazzFujiPresetsTest {
     @Test
     fun eachLookUsesA3dLutAndNoHeavy1dChains() {
         presets.forEach { p ->
-            assertEquals("${p.name} filmLook 应为 1..6", true, p.filmLook in 1..6)
+            assertEquals("${p.name} filmLook 应为 1..7", true, p.filmLook in 1..7)
             assertTrue("${p.name} 必须挂载 3D LUT", DazzFilmLut.get(p.filmLook) != null)
             // 3D LUT 已含影调：1D curve 必须为 null，避免二次施加。
             assertEquals("${p.name} 不应再带 1D 曲线", null, p.curve)
@@ -77,13 +78,13 @@ class DazzFujiPresetsTest {
             assertEquals("不应保留清晰度卷积", 0f, a.clarity)
             assertTrue("强度为满档", a.presetStrength == 100f)
         }
-        assertEquals("六款 filmLook 应互不相同", 6, presets.map { it.filmLook }.toSet().size)
+        assertEquals("七款 filmLook 应互不相同", 7, presets.map { it.filmLook }.toSet().size)
     }
 
     @Test
     fun contentHashesAreStableUniqueAndNamespaced() {
         val hashes = presets.map { it.contentHash }
-        assertEquals(6, hashes.toSet().size)
+        assertEquals(7, hashes.toSet().size)
         assertTrue(hashes.all { it.startsWith("dazz3:") })
         assertTrue(hashes.none {
             it.startsWith("nic:") || it.startsWith("nikonpc:") ||
@@ -93,7 +94,8 @@ class DazzFujiPresetsTest {
             listOf(
                 "dazz3:fxn_r_classic_neg_v3", "dazz3:classic_u_superia400",
                 "dazz3:nostalgic_neg",                 "dazz3:ofm_r_ricoh_neg_v6",
-                "dazz3:film_flash_portrait_v6",        "dazz3:soft_glow_ambience"
+                "dazz3:film_flash_portrait_v6",        "dazz3:soft_glow_ambience",
+                "dazz3:blue_tone_portrait"
             ),
             hashes
         )
@@ -142,7 +144,7 @@ class DazzFujiPresetsTest {
 
     @Test
     fun allLooksAreDistinct() {
-        // 取几个非肤色色样，六款两两之间必须拉开明显差异（任一通道差 > 6）。
+        // 取几个非肤色色样，七款两两之间必须拉开明显差异（任一通道差 > 6）。
         val env = swatches.filter { it.name in setOf("shadow", "blueSky", "green", "whiteWall") }
         val looks = presets.map { it.filmLook }
         var distinctPairs = 0
@@ -155,7 +157,7 @@ class DazzFujiPresetsTest {
             }
             if (maxDiff > 6) distinctPairs++
         }
-        assertTrue("六款 LUT 两两之间都应有明显差异（实际对数=$distinctPairs）", distinctPairs == 15)
+        assertTrue("七款 LUT 两两之间都应有明显差异（实际对数=$distinctPairs）", distinctPairs == 21)
     }
 
     @Test
@@ -164,17 +166,27 @@ class DazzFujiPresetsTest {
         // R-B 保持为明显正值（暖调），不会出现 R-B 接近 0 或负值（发青发灰）。
         // OFM R 理光负片 1.6.88 走「色调-30 淡淡黄绿 + 肤色去红」：skinSatDelta=-0.14
         // 把肤色 R-B 从 +38 压到 ≈+28，仍明显暖调、不发青，属风格例外：下限放宽到 26；
+        // 蓝调人像 1.6.109 走「白皙化」：skinSatDelta=-0.18 + liftRGB 偏蓝，把肤色 B 通道
+        // 提亮约 33（白皙通透，符合样片 R-B≈+25~32），shift 放宽到 36、暖调下限 28；
         // 其余款按暖调下限 origRB-16。
         val skin = swatches.first { it.name == "skin" }
         val origRB = skin.r - skin.b
         looks@ for (p in presets) {
             val out = sampleRgb(p.filmLook, skin.r, skin.g, skin.b)
             val maxShift = maxOf(kotlin.math.abs(out[0] - skin.r), kotlin.math.abs(out[1] - skin.g), kotlin.math.abs(out[2] - skin.b))
-            // OFM R 因单独去红，R 通道位移 ≈23，特例放宽到 25；其余款 24。
-            val shiftLimit = if (p.filmLook == com.fujikon.app.dazz.DazzFilmLut.LOOK_OFM_R) 25 else 24
+            // OFM R 因单独去红位移≈23 放宽到 25；蓝调人像白皙化位移≈33 放宽到 36；其余 24。
+            val shiftLimit = when (p.filmLook) {
+                com.fujikon.app.dazz.DazzFilmLut.LOOK_OFM_R -> 25
+                com.fujikon.app.dazz.DazzFilmLut.LOOK_BLUE_TONE -> 36
+                else -> 24
+            }
             assertTrue("${p.name} 肤色不应被大改（shift=$maxShift）", maxShift <= shiftLimit)
             val rb = out[0] - out[2]
-            val floor = if (p.filmLook == com.fujikon.app.dazz.DazzFilmLut.LOOK_OFM_R) 26 else origRB - 16
+            val floor = when (p.filmLook) {
+                com.fujikon.app.dazz.DazzFilmLut.LOOK_OFM_R -> 26
+                com.fujikon.app.dazz.DazzFilmLut.LOOK_BLUE_TONE -> 28
+                else -> origRB - 16
+            }
             assertTrue("${p.name} 肤色应保持暖调不泛青（R-B=$rb vs 下限 $floor）", rb >= floor)
         }
     }

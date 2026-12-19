@@ -195,7 +195,7 @@ class RepositoryRobolectricTest {
         val first = com.fujikon.app.nic.builtInCloudPresets().map { it.contentHash }
         val second = com.fujikon.app.nic.builtInCloudPresets().map { it.contentHash }
         assertEquals(first, second)
-        assertEquals(16, first.size)
+        assertEquals(17, first.size)
         assertEquals(
             listOf(
                 "nic:01JSBM30XWQ6GG4XK0KSZ3FQEK",
@@ -213,7 +213,8 @@ class RepositoryRobolectricTest {
                 "dazz3:nostalgic_neg",
                 "dazz3:ofm_r_ricoh_neg_v6",
                 "dazz3:film_flash_portrait_v6",
-                "dazz3:soft_glow_ambience"
+                "dazz3:soft_glow_ambience",
+                "dazz3:blue_tone_portrait"
             ),
             first
         )

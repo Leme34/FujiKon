@@ -18,7 +18,7 @@ import kotlin.math.min
  * 天空、白墙）保护，避免泛粉泛黄。差异因此体现在环境色（背景、花、衣、木墙），
  * 而肤色三款都保持干净通透。
  *
- * LUT 由 [build] 按 look 生成一次并缓存；3 款常驻约 1.3MB，属一次性开销。
+ * LUT 由 [build] 按 look 生成一次并缓存；每款 33³×3 float 约 0.5MB，按需生成。
  */
 object DazzFilmLut {
     const val N = 33
@@ -34,8 +34,10 @@ object DazzFilmLut {
     const val LOOK_FLASH_PORTRAIT = 5
     /** 氛围感柔光（1.6.102 建立，1.6.104 按抖音柔光配对视频重做）：压暗增对比 + 暗部青绿冷调 + 中间调压蓝 + 高光暖黄。 */
     const val LOOK_SOFT_GLOW = 6
+    /** 蓝调人像（1.6.109）：按 10 张赛里木湖冬日蓝调作品色彩指纹拟合——全局减红增蓝、暗部青蓝、高光近中性白、肤色白皙通透。 */
+    const val LOOK_BLUE_TONE = 7
 
-    private val maxLook = LOOK_SOFT_GLOW
+    private val maxLook = LOOK_BLUE_TONE
     private val cache = arrayOfNulls<FloatArray>(maxLook + 1)
     private val samplers = arrayOfNulls<Sampler>(maxLook + 1)
 
@@ -324,6 +326,41 @@ object DazzFilmLut {
         liftRGB = floatArrayOf(0.693f, 0.288f, 0.103f)
     )
 
+    /**
+     * 蓝调人像（1.6.109）：按 10 张赛里木湖冬日蓝调作品的色彩指纹拟合。
+     *
+     * 样片实测（10 张均值，逐像素分区统计）：
+     *  - 全部 10 张都是冷调，全图 R-B 介于 -28~-87；
+     *  - 蓝偏随亮度递减：暗部 RGB≈[12,45,71] R-B≈-59、中间调[89,142,174] R-B≈-85、
+     *    高光[210,222,230] R-B≈-20（近中性白，白物/雪地干净不染蓝）；
+     *  - 天空 R-B≈-109~-153、湖水 R-B≈-130~-148，蓝而通透；
+     *  - 人像肤色 R-B≈+25~+32、亮度 136~188，白皙偏暖、低饱和，在冷蓝环境里突出；
+     *  - 枯草/暖色物体 R-B 仅 +14~+22，与肤色同向（温和的暖），不可过度提红。
+     *
+     * 因此本 look：tone 暗部略抬（不死黑、保留蓝调层次）+ 中间调提亮通透 + 高光柔和回收；
+     * 三区色偏全局减红增蓝（暗部强青蓝、中间调蓝、高光近中性微蓝）；肤色椭圆权重高的
+     * 区域（含枯草等暖色）保护强度降低到 0.35，让色偏把暖色收敛到低饱和温和暖调——
+     * 这正是样片「暖色也不红、整体冷蓝」的关键，liftRGB 用中性偏蓝配比把肤色提到白皙
+     * 而非发青发灰；sat=1.0 保持环境蓝调鲜明。光晕扩散不在此 LUT 内。
+     */
+    private val BLUE_TONE = Spec(
+        tone = floatArrayOf(
+            0.000f, 0.010f, 0.200f, 0.225f, 0.350f, 0.385f, 0.500f, 0.545f,
+            0.650f, 0.700f, 0.800f, 0.850f, 0.920f, 0.950f, 1.000f, 1.000f
+        ),
+        s0 = 0.24f, s1 = 0.50f, h0 = 0.58f, h1 = 0.88f,
+        // 三区色偏：暗部强青蓝(-0.115/-0.028/+0.045)、中间调蓝(-0.075/-0.018/+0.028)、
+        // 高光近中性微蓝(-0.022/-0.006/+0.008)，蓝偏随亮度递减，白物保持干净。
+        shadow = floatArrayOf(-0.115f, -0.028f, 0.045f),
+        mid = floatArrayOf(-0.075f, -0.018f, 0.028f),
+        high = floatArrayOf(-0.022f, -0.006f, 0.008f),
+        // 暖色椭圆（含肤色/枯草）保护降到 0.35，让全局减红增蓝把暖色收敛到温和低饱和；
+        // skinSatDelta 负值单独去红，liftRGB 中性偏蓝把肤色提到白皙而非泛青泛红。
+        skinProtect = 0.35f, skinLift = 0.090f, sat = 1.0f, skinSatDelta = -0.18f,
+        hprot = 0.30f, gcast = floatArrayOf(0f, 0f, 0f), redBoost = 0f,
+        liftRGB = floatArrayOf(0.000f, 0.100f, 0.720f)
+    )
+
     private fun specOf(look: Int): Spec = when (look) {
         LOOK_FXN_R -> FXN_R
         LOOK_CLASSIC_U -> CLASSIC_U
@@ -331,6 +368,7 @@ object DazzFilmLut {
         LOOK_OFM_R -> OFM_R
         LOOK_FLASH_PORTRAIT -> FLASH_PORTRAIT
         LOOK_SOFT_GLOW -> SOFT_GLOW
+        LOOK_BLUE_TONE -> BLUE_TONE
         else -> FXN_R
     }
 

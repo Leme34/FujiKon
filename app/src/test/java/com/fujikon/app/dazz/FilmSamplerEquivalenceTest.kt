@@ -12,7 +12,7 @@ class FilmSamplerEquivalenceTest {
 
     @Test
     fun samplerMatchesDirectSamplingForEveryLook() {
-        for (look in DazzFilmLut.LOOK_FXN_R..DazzFilmLut.LOOK_SOFT_GLOW) {
+        for (look in DazzFilmLut.LOOK_FXN_R..DazzFilmLut.LOOK_BLUE_TONE) {
             val lut = DazzFilmLut.get(look) ?: continue
             val sampler = DazzFilmLut.sampler(look) ?: continue
             val rnd = Random(look * 7919L)
