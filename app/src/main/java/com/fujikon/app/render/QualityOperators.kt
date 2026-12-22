@@ -64,32 +64,25 @@ object QualityOperators {
         1f - smoothstep(0.68f, 0.92f, i / (LUT_SIZE - 1).toFloat())
     }
 
-    /**
-     * Edge-preserving denoise: a small bilateral filter whose colour-distance
-     * weight rejects pixels across an edge. Runs BEFORE sharpening so the
-     * existing unsharp mask does not amplify noise.
-     */
-    fun applyDenoise(
-        pixels: IntArray, width: Int, height: Int, amount: Float, job: Job?,
-        snapshot: IntArray? = null, fromRow: Int = 0, toRow: Int = height
+    /** 双边降噪的只依赖强度参数表；整次渲染只构建一次，不再按并行区间重复算 19.5 万次 exp。 */
+    class DenoiseParams internal constructor(
+        val radius: Int,
+        val mix: Float,
+        val expLut: FloatArray,
+        val dxs: IntArray,
+        val dys: IntArray,
+        val spatials: FloatArray
     ) {
+        val count: Int get() = dxs.size
+    }
+
+    fun prepareDenoise(amount: Float): DenoiseParams? {
         val strength = (amount / 100f).coerceIn(0f, 1f)
-        if (strength <= 0.001f) return
-        // 并行渲染时由调用方传入「只读整帧快照」，保证所有线程读到同一份
-        // denoise 前的像素；串行/兼容调用则在快路径之后就地拷贝，语义不变。
-        val source = snapshot ?: pixels.copyOf()
+        if (strength <= 0.001f) return null
         val sigma = 16f + strength * 34f
         val twoSigma2 = 2f * sigma * sigma
         val radius = if (strength > 0.65f) 2 else 1
         val mix = strength * 0.88f
-
-        // 1.6.96 性能：颜色距离平方 d2 = dr²+dg²+db² 必为整数（dr/dg/db 均为
-        // 两像素通道之差，∈[-255,255]，故 d2∈[0,195075]）。旧实现每像素对
-        // 每个邻居调用一次超越函数 exp(-d2/twoSigma2)（radius=2 时高达 24 次/
-        // 像素），20M 照片导出即数亿次 exp。改为一次性填表 + O(1) 查表：
-        // LUT[i] = exp(-i/twoSigma2) 与原 exp(-d2/twoSigma2) 逐位一致；邻居偏移
-        // 与空间权重 1/(1+dx²+dy²) 只依赖 radius，也预计算。遍历顺序保持 dy 外
-        // dx 内，累加顺序不变，因此输出与原实现逐像素完全相同（画质无损）。
         val expLut = FloatArray(MAX_COLOR_DIST_SQ + 1) { i -> exp(-(i.toFloat()) / twoSigma2) }
         val count = (2 * radius + 1) * (2 * radius + 1) - 1
         val dxs = IntArray(count)
@@ -101,13 +94,38 @@ object QualityOperators {
                 if (dx == 0 && dy == 0) continue
                 dxs[k] = dx
                 dys[k] = dy
-                // Spatial term keeps the filter compact; colour term is what
-                // actually preserves hair / fabric edges.
                 spatials[k] = 1f / (1f + dx * dx + dy * dy)
                 k++
             }
         }
+        return DenoiseParams(radius, mix, expLut, dxs, dys, spatials)
+    }
 
+    /**
+     * Edge-preserving denoise: a small bilateral filter whose colour-distance
+     * weight rejects pixels across an edge. Runs BEFORE sharpening so the
+     * existing unsharp mask does not amplify noise.
+     */
+    fun applyDenoise(
+        pixels: IntArray, width: Int, height: Int, amount: Float, job: Job?,
+        snapshot: IntArray? = null, fromRow: Int = 0, toRow: Int = height
+    ) {
+        val params = prepareDenoise(amount) ?: return
+        val source = snapshot ?: pixels.copyOf()
+        applyDenoiseWithSnapshot(pixels, width, height, params, source, fromRow, toRow, job)
+    }
+
+    /** 按行区间写回，只读并行前固定的整帧快照，保证并行/串行逐像素等价。 */
+    internal fun applyDenoiseWithSnapshot(
+        pixels: IntArray, width: Int, height: Int, params: DenoiseParams,
+        source: IntArray, fromRow: Int, toRow: Int, job: Job?
+    ) {
+        val mix = params.mix
+        val expLut = params.expLut
+        val dxs = params.dxs
+        val dys = params.dys
+        val spatials = params.spatials
+        val count = params.count
         for (y in fromRow until toRow) {
             if ((y and 0x0F) == 0) checkCancelled(job)
             var i = y * width
@@ -133,10 +151,11 @@ object QualityOperators {
                 }
                 if (sumW > 0f) {
                     val avgR = sumR / sumW; val avgG = sumG / sumW; val avgB = sumB / sumW
-                    val r = cr + (avgR - cr) * mix
-                    val g = cg + (avgG - cg) * mix
-                    val b = cb + (avgB - cb) * mix
-                    pixels[i] = pack(r, g, b)
+                    pixels[i] = pack(
+                        cr + (avgR - cr) * mix,
+                        cg + (avgG - cg) * mix,
+                        cb + (avgB - cb) * mix
+                    )
                 }
                 i++
             }
@@ -411,14 +430,21 @@ object QualityOperators {
      * @param out 目标像素数组（就地叠加光晕）
      * @param snapshot 模糊前的整帧只读像素快照（可与 out 同引用之外另存）
      */
-    fun applySoftGlow(
-        out: IntArray, width: Int, height: Int,
-        amount: Float, snapshot: IntArray, job: Job?,
-        fromRow: Int = 0, toRow: Int = height,
-        threshold: Float = 0.62f
-    ) {
+    /** 柔光高光网格：由 prepareGlowGrid 只算一次，供所有行区间只读共享。 */
+    class GlowGrid internal constructor(
+        val blurred: FloatArray,
+        val gw: Int,
+        val gh: Int,
+        val gain: Float
+    )
+
+    /** 提取高光到低分辨率网格并做两次可分离盒模糊；整次渲染只调用一次。 */
+    fun prepareGlowGrid(
+        snapshot: IntArray, width: Int, height: Int,
+        amount: Float, job: Job?, threshold: Float = 0.62f
+    ): GlowGrid? {
         val strength = (amount / 100f).coerceIn(0f, 1f)
-        if (strength <= 0.001f || width < 2 || height < 2) return
+        if (strength <= 0.001f || width < 2 || height < 2) return null
         checkCancelled(job)
 
         val step = 4
@@ -453,9 +479,20 @@ object QualityOperators {
         val blurred = FloatArray(bright.size)
         boxBlurH(bright, tmp, gw, gh, radius, job)
         boxBlurV(tmp, blurred, gw, gh, radius, job)
+        return GlowGrid(blurred, gw, gh, strength * 0.72f)
+    }
 
+    /** 把已算好的光晕网格按行区间 screen 叠回原图，无跨行依赖。 */
+    fun applyGlowRows(
+        out: IntArray, width: Int, grid: GlowGrid, job: Job?,
+        fromRow: Int = 0, toRow: Int = out.size / width
+    ) {
+        val blurred = grid.blurred
+        val gw = grid.gw
+        val gh = grid.gh
+        val step = 4
+        val gain = grid.gain
         // 3) screen 叠回（按行并行；只读 blurred 网格，天然无跨行依赖）。
-        val gain = strength * 0.72f
         for (y in fromRow until toRow) {
             if ((y and 0x0F) == 0) checkCancelled(job)
             val gy = min(y / step, gh - 1)
@@ -498,6 +535,17 @@ object QualityOperators {
                 i++
             }
         }
+    }
+
+    /** 兼容旧调用：先算一次光晕网格，再按区间叠回。 */
+    fun applySoftGlow(
+        out: IntArray, width: Int, height: Int,
+        amount: Float, snapshot: IntArray, job: Job?,
+        fromRow: Int = 0, toRow: Int = height,
+        threshold: Float = 0.62f
+    ) {
+        val grid = prepareGlowGrid(snapshot, width, height, amount, job, threshold) ?: return
+        applyGlowRows(out, width, grid, job, fromRow, toRow)
     }
 
     /** 水平盒模糊（可分离第一步）。 */

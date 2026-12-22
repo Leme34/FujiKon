@@ -85,16 +85,19 @@ class ExportManager(
         // 1.6.97 保真：预读每张原图最长边（inJustDecodeBounds，开销极小）。
         // 首档一律按原图全分辨率导出，绝不预先缩水；只有当原图超过安全上限
         // 且存在多张大图时才改串行，避免并发全分辨率位图触发 OOM 降级。
-        val originalLongests = photos.map { photo ->
+        val originalBounds = photos.map { photo ->
             val w = photo.width
             val h = photo.height
             if (w > 0 && h > 0) {
-                maxOf(w, h)
+                w to h
             } else {
-                BitmapLoader.readBounds(context, photo.uri)?.let { maxOf(it.first, it.second) }
-                    ?: BitmapLoader.maxExportLongest()
+                BitmapLoader.readBounds(context, photo.uri) ?: run {
+                    val safe = BitmapLoader.maxExportLongest()
+                    safe to safe
+                }
             }
         }
+        val originalLongests = originalBounds.map { maxOf(it.first, it.second) }
         val parallel = parallelism(photos.size, originalLongests)
         val saved = Collections.synchronizedList(mutableListOf<Uri>())
         val failures = Collections.synchronizedList(mutableListOf<String>())
@@ -123,7 +126,7 @@ class ExportManager(
                         emit(Progress(inFlight, photos.size, photo.displayName, ""))
                         val photoPreset = presetFor(photo.id, preset, presetsByPhoto)
                         val result = exportOne(
-                            photo, photoPreset, options, originalLongests[index], finalImageUris,
+                            photo, photoPreset, options, originalBounds[index], finalImageUris,
                             inFlight, photos.size, emit
                         )
                         when (result) {
@@ -172,7 +175,7 @@ class ExportManager(
         photo: PhotoItem,
         preset: Preset,
         options: Options,
-        originalLongest: Int,
+        originalBounds: Pair<Int, Int>,
         finalImageUris: Map<Long, Uri>,
         index: Int,
         total: Int,
@@ -192,7 +195,8 @@ class ExportManager(
                     context = context, bitmap = rendered, format = options.format,
                     album = options.album, baseName = photo.displayName,
                     presetName = preset.name, sourceUri = photo.uri,
-                    dateTaken = if (options.preserveExif) ExifWriter.readDateTaken(context, photo.uri) else null,
+                    // GallerySaver 在复制 EXIF 时顺带取回拍摄时间，避免二次打开大图流。
+                    dateTaken = null,
                     preserveExif = options.preserveExif
                 )
                 OneResult.Saved(uri)
@@ -206,15 +210,27 @@ class ExportManager(
             }
         }
 
-        // 1.6.97 保真阶梯：首档一律用原图全分辨率（originalLongest），不再预先
-        // 砍到 4900 —— 20M 相机原图（长边 6016）得以原样导出。只有真正发生
-        // OOM 才按原图长边的 0.7 / 0.5 / 0.36 逐级降级（对任意尺寸都有多档可退，
-        // 小图同样保留降级能力）。每次降级前释放上一份位图并触发 GC。
+        // 1.6.110 提速：首档直接按「设备可用堆的安全像素上限」一次选准，
+        // 而不是盲目先试全分辨率再 OOM 重试。旧实现 20M 原图首档 24M 像素
+        // 峰值需 >400MB，真机先解码/渲染几十秒才 OOM，触发 GC 卡顿后再缩到
+        // 0.7 档重试，是「导出要等 5 分钟」的主要来源。现在按原图宽高比把
+        // 首档精确压到安全上限（通常仍保留 15M+ 像素，肉眼与原图无差），
+        // 一次成功；0.7 / 0.5 / 0.36 仅作为极端低内存设备的兜底。
+        val (bw, bh) = originalBounds
+        val originalLongest = maxOf(bw, bh)
+        val originalPixels = bw.toLong() * bh
+        val safePixels = BitmapLoader.maxExportPixels()
+        val firstLongest = if (originalPixels <= safePixels || bw <= 0 || bh <= 0) {
+            originalLongest
+        } else {
+            kotlin.math.sqrt(safePixels.toDouble() * originalLongest / minOf(bw, bh))
+                .toInt().coerceIn(1, originalLongest)
+        }
         val steps = listOf(
-            originalLongest,
-            (originalLongest * 0.7f).toInt(),
-            (originalLongest * 0.5f).toInt(),
-            (originalLongest * 0.36f).toInt()
+            firstLongest,
+            (firstLongest * 0.7f).toInt(),
+            (firstLongest * 0.5f).toInt(),
+            (firstLongest * 0.36f).toInt()
         ).distinct().sortedDescending()
         var lastErr: String? = null
         for (longest in steps) {
@@ -231,7 +247,8 @@ class ExportManager(
                     context = context, bitmap = rendered, format = options.format,
                     album = options.album, baseName = photo.displayName,
                     presetName = preset.name, sourceUri = photo.uri,
-                    dateTaken = if (options.preserveExif) ExifWriter.readDateTaken(context, photo.uri) else null,
+                    // GallerySaver 在复制 EXIF 时顺带取回拍摄时间，避免二次打开大图流。
+                    dateTaken = null,
                     preserveExif = options.preserveExif
                 )
                 return OneResult.Saved(uri)

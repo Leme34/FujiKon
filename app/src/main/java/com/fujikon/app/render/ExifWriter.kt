@@ -58,10 +58,11 @@ object ExifWriter {
         ExifInterface.TAG_GPS_PROCESSING_METHOD
     )
 
-    fun copy(context: Context, sourceUri: Uri, targetFile: File, width: Int, height: Int) {
-        runCatching {
+    /** 复制相机元数据，并顺带返回拍摄时间，避免调用方再打开一次原图流。 */
+    fun copy(context: Context, sourceUri: Uri, targetFile: File, width: Int, height: Int): Long? {
+        return runCatching {
             val source = context.contentResolver.openInputStream(sourceUri)?.use { ExifInterface(it) }
-                ?: return
+                ?: return@runCatching null
             val target = ExifInterface(targetFile.absolutePath)
             TAGS.forEach { tag ->
                 val value = runCatching { source.getAttribute(tag) }.getOrNull()
@@ -74,7 +75,11 @@ object ExifWriter {
             target.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION, height.toString())
             target.setAttribute(ExifInterface.TAG_SOFTWARE, "FujiKon 1.0")
             target.saveAttributes()
-        }
+            val text = (source.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?.takeUnless { it.isNullOrBlank() }
+                ?: source.getAttribute(ExifInterface.TAG_DATETIME))?.trim()
+            text?.let { parseDate(it) }
+        }.getOrNull()
     }
 
     fun readDateTaken(context: Context, uri: Uri): Long? {
@@ -86,10 +91,12 @@ object ExifWriter {
                     ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
             }
         }.getOrNull()?.trim() ?: return null
-        return runCatching {
-            SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).parse(text)?.time
-        }.getOrNull()?.takeIf { it > 0L }
+        return parseDate(text)
     }
+
+    private fun parseDate(text: String): Long? = runCatching {
+        SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).parse(text)?.time
+    }.getOrNull()?.takeIf { it > 0L }
 
     fun formatDate(timestamp: Long): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(timestamp))

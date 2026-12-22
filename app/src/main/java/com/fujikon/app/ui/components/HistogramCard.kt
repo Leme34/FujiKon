@@ -60,6 +60,7 @@ import com.fujikon.app.ui.theme.Outline
 import com.fujikon.app.ui.theme.TextPrimary
 import com.fujikon.app.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -156,6 +157,9 @@ fun HistogramCard(
     // 现在统计只算一次，推荐与提示共用；昂贵的 render→verify 闭环仍只在按钮
     // 点击时执行，滑块拖动不会卡顿。输出与合并前逐项一致。
     LaunchedEffect(bitmap, presets, currentAdjustments, understanding) {
+        // 1.6.110 提速：连续调节时新值会取消上一次协程，120ms 防抖保证
+        // 只在手指停下后算一次直方图/建议/推荐，不再随每个中间参数重复全帧分析。
+        delay(120)
         val result = withContext(Dispatchers.Default) {
             val stats = AutoEnhance.analyse(bitmap)
             if (stats == null) {

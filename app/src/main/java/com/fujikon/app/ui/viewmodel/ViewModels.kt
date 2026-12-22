@@ -879,6 +879,18 @@ class EditorViewModel(
         override fun sizeOf(key: Long, value: Bitmap): Int = 1
         override fun entryRemoved(evicted: Boolean, key: Long, oldValue: Bitmap, newValue: Bitmap?) {}
     }
+
+    /**
+     * 1.6.110：拖动期间已渲染好的低分辨率帧按编辑状态暂存。松手触发
+     * [renderCurrent] 时立即显示这一帧（零等待），高清成片随后在后台补齐，
+     * 彻底消除「松手后还要再等一次全帧渲染」的卡顿感。
+     */
+    private val fastFrameCache = object : LruCache<FrameKey, Bitmap>(8) {
+        override fun sizeOf(key: FrameKey, value: Bitmap): Int = 1
+        override fun entryRemoved(
+            evicted: Boolean, key: FrameKey, oldValue: Bitmap, newValue: Bitmap?
+        ) {}
+    }
     internal val fastPreviewMaxDimension: Int
         get() = (previewMaxDimension / 2).coerceIn(720, 1024)
 
@@ -1656,6 +1668,10 @@ class EditorViewModel(
                     if (generation == renderGeneration &&
                         _state.value.currentPhoto?.id == photo.id
                     ) {
+                        val fastKey = currentFrameKey(
+                            snapshot.copy(adjustments = adjustments.normalized())
+                        )
+                        if (fastKey != null) fastFrameCache.put(fastKey, fastFrame)
                         _state.update { current ->
                             if (generation != renderGeneration ||
                                 current.currentPhoto?.id != photo.id
@@ -1864,8 +1880,18 @@ class EditorViewModel(
             return
         }
 
+        // 1.6.110：松手/撤销/重做时先把拖动阶段已算好的低分辨率帧立即显示，
+        // 高清帧仍在后台继续渲染并覆盖，用户不再感知「再等一遍」。
+        val fast = frameKey?.let { fastFrameCache.get(it) }
+        if (fast != null) {
+            _state.update { current ->
+                if (current.currentPhoto?.id != photo.id) current
+                else current.copy(rendered = fast, loading = false, error = null)
+            }
+        }
+
         renderJob = viewModelScope.launch {
-            _state.update { it.copy(loading = true, error = null) }
+            _state.update { it.copy(loading = fast == null, error = null) }
             try {
                 // 1.6.38 performance fix: decoding AND every full-frame pixel
                 // pass run on the background dispatcher. They used to execute
@@ -1924,6 +1950,7 @@ class EditorViewModel(
                         )
                     }
                     frameCache.put(frameKey, frame)
+                    fastFrameCache.remove(frameKey)
                 }
                 _state.update { current ->
                     if (generation != renderGeneration ||

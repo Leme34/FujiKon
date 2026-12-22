@@ -54,12 +54,13 @@ object GallerySaver {
                 if (!compressed) throw IOException("图片编码失败")
             }
 
-            if (preserveExif && !isPng && sourceUri != null) {
+            // 单次打开原图读取全部 EXIF，同时取回拍摄时间，省去导出端二次打开 20M 原图。
+            val exifDate = if (preserveExif && !isPng && sourceUri != null) {
                 ExifWriter.copy(context, sourceUri, temp, bitmap.width, bitmap.height)
-            }
+            } else null
 
             if (Build.VERSION.SDK_INT >= 29) {
-                saveViaMediaStore(context, temp, displayName, mime, safeAlbum, dateTaken)
+                saveViaMediaStore(context, temp, displayName, mime, safeAlbum, dateTaken ?: exifDate)
             } else {
                 saveLegacy(context, temp, displayName, mime, safeAlbum)
             }
