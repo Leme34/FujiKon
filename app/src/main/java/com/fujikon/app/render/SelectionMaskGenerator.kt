@@ -269,7 +269,7 @@ object SelectionMaskGenerator {
         val score = FloatArray(n)
 
         for (y in 0 until h) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             val ny = y.toFloat() / (h - 1).coerceAtLeast(1)
             for (x in 0 until w) {
                 val i = y * w + x
@@ -336,7 +336,7 @@ object SelectionMaskGenerator {
 
         val rowMean = FloatArray(h)
         for (y in 0 until h) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             var sum = 0f
             for (x in 0 until w) sum += likelihood(y * w + x)
             rowMean[y] = sum / w
@@ -411,7 +411,7 @@ object SelectionMaskGenerator {
         val weight = FloatArray(n)
 
         for (y in 0 until h) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             for (x in 0 until w) {
                 val i = y * w + x
                 var best = Float.MAX_VALUE

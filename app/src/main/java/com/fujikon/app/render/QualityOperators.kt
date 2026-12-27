@@ -123,23 +123,32 @@ object QualityOperators {
         val mix = params.mix
         val expLut = params.expLut
         val dxs = params.dxs
-        val dys = params.dys
         val spatials = params.spatials
         val count = params.count
+        val radius = params.radius
+        // 每个邻居的行基址只依赖 y，整行算一次；内部列无需任何 coerceIn 或乘法。
+        val rowBases = IntArray(count)
+        val innerEnd = (width - radius).coerceAtLeast(radius)
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
-            var i = y * width
+            if ((y and 0x07) == 0) checkCancelled(job)
+            var n = 0
+            while (n < count) {
+                rowBases[n] = (y + params.dys[n]).coerceIn(0, height - 1) * width
+                n++
+            }
+            val rowStart = y * width
             for (x in 0 until width) {
+                val i = rowStart + x
                 val c = source[i]
                 val cr = ((c shr 16) and 0xFF).toFloat()
                 val cg = ((c shr 8) and 0xFF).toFloat()
                 val cb = (c and 0xFF).toFloat()
                 var sumR = 0f; var sumG = 0f; var sumB = 0f; var sumW = 0f
-                var n = 0
+                val interior = x >= radius && x < innerEnd
+                n = 0
                 while (n < count) {
-                    val sy = (y + dys[n]).coerceIn(0, height - 1)
-                    val sx = (x + dxs[n]).coerceIn(0, width - 1)
-                    val pixel = source[sy * width + sx]
+                    val sx = if (interior) x + dxs[n] else (x + dxs[n]).coerceIn(0, width - 1)
+                    val pixel = source[rowBases[n] + sx]
                     val nr = ((pixel shr 16) and 0xFF).toFloat()
                     val ng = ((pixel shr 8) and 0xFF).toFloat()
                     val nb = (pixel and 0xFF).toFloat()
@@ -157,7 +166,6 @@ object QualityOperators {
                         cb + (avgB - cb) * mix
                     )
                 }
-                i++
             }
         }
     }
@@ -172,7 +180,7 @@ object QualityOperators {
         val range = pc.hueRange.coerceAtLeast(1f)
         val hsl = FloatArray(3)
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             var i = y * width
             for (x in 0 until width) {
                 val c = pixels[i]
@@ -212,7 +220,7 @@ object QualityOperators {
         if (strength <= 0.001f) return
         val amplitude = strength * 17f
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             var i = y * width
             for (x in 0 until width) {
                 val noise = hashNoise(x, y)
@@ -244,7 +252,7 @@ object QualityOperators {
         val invSqrt2 = 1f / sqrt(2f)
         val colNx = FloatArray(width) { x -> (x * invW - 1f) }
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             val ny = y * invH - 1f
             var i = y * width
             for (x in 0 until width) {
@@ -289,11 +297,37 @@ object QualityOperators {
         val invH = 2f / (height - 1).coerceAtLeast(1)
         val invSqrt2 = 1f / sqrt(2f)
         val colNx = FloatArray(width) { x -> (x * invW - 1f) }
+        // 闪光空间权重、暗角因子、颗粒噪声都只依赖坐标，每行按列预计算一次；
+        // 逐像素热循环不再有任何 sqrt / hashNoise，且运算顺序与旧实现逐位一致。
+        val flashRowW = if (doFlash) FloatArray(width) else null
+        val vigRowFactor = if (doVignette) FloatArray(width) else null
+        val grainRow = if (doGrain) FloatArray(width) else null
 
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             val ny = y * invH - 1f
             val flashDy = ny - 0.35f
+            if (doFlash) {
+                val rowW = flashRowW!!
+                for (x in 0 until width) {
+                    val nx = colNx[x]
+                    val d = (sqrt(nx * nx + flashDy * flashDy) * invSqrt2).coerceIn(0f, 1f)
+                    rowW[x] = FLASH_WEIGHT_LUT[(d * (LUT_SIZE - 1)).toInt().coerceIn(0, LUT_SIZE - 1)]
+                }
+            }
+            if (doVignette) {
+                val rowF = vigRowFactor!!
+                for (x in 0 until width) {
+                    val nx = colNx[x]
+                    val d = sqrt(nx * nx + ny * ny) * invSqrt2
+                    val w = VIGNETTE_WEIGHT_LUT[(d * (LUT_SIZE - 1)).toInt().coerceIn(0, LUT_SIZE - 1)]
+                    rowF[x] = 1f + vigStrength * 0.62f * w
+                }
+            }
+            if (doGrain) {
+                val rowG = grainRow!!
+                for (x in 0 until width) rowG[x] = hashNoise(x, y) * grainAmp
+            }
             var i = y * width
             for (x in 0 until width) {
                 val c = pixels[i]
@@ -303,9 +337,7 @@ object QualityOperators {
 
                 // 1) 闪光：亮度桶取闪光前的整数通道，与独立算子一致。
                 if (doFlash) {
-                    val nx = colNx[x]
-                    val d = (sqrt(nx * nx + flashDy * flashDy) * invSqrt2).coerceIn(0f, 1f)
-                    val w = FLASH_WEIGHT_LUT[(d * (LUT_SIZE - 1)).toInt().coerceIn(0, LUT_SIZE - 1)]
+                    val w = flashRowW!![x]
                     val lumaBucket = ((r * 77 + g * 150 + b * 29) shr 8).coerceIn(0, LUT_SIZE - 1)
                     val factor = 1f + flashStrength *
                         (0.30f * w * FLASH_GUARD_LUT[lumaBucket] - 0.18f * (1f - w))
@@ -316,7 +348,7 @@ object QualityOperators {
 
                 // 2) 颗粒：亮度权重取闪光后已取整的通道。
                 if (doGrain) {
-                    val add = hashNoise(x, y) * grainAmp *
+                    val add = grainRow!![x] *
                         GRAIN_WEIGHT_LUT[(r * 0.299f + g * 0.587f + b * 0.114f)
                             .toInt().coerceIn(0, LUT_SIZE - 1)]
                     r = (r + add).roundToInt().coerceIn(0, 255)
@@ -326,10 +358,7 @@ object QualityOperators {
 
                 // 3) 暗角：只依赖坐标，乘算后取整钳制。
                 if (doVignette) {
-                    val nx = colNx[x]
-                    val d = sqrt(nx * nx + ny * ny) * invSqrt2
-                    val w = VIGNETTE_WEIGHT_LUT[(d * (LUT_SIZE - 1)).toInt().coerceIn(0, LUT_SIZE - 1)]
-                    val factor = 1f + vigStrength * 0.62f * w
+                    val factor = vigRowFactor!![x]
                     r = (r * factor).roundToInt().coerceIn(0, 255)
                     g = (g * factor).roundToInt().coerceIn(0, 255)
                     b = (b * factor).roundToInt().coerceIn(0, 255)
@@ -383,7 +412,7 @@ object QualityOperators {
         val invSqrt2 = 1f / sqrt(2f)
         val colNx = FloatArray(width) { x -> (x * invW - 1f) }
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             val ny = y * invH - 1f
             val dy = ny - 0.35f
             var i = y * width
@@ -494,7 +523,7 @@ object QualityOperators {
         val gain = grid.gain
         // 3) screen 叠回（按行并行；只读 blurred 网格，天然无跨行依赖）。
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             val gy = min(y / step, gh - 1)
             val fy = (y - gy * step).toFloat() / step
             val gy2 = min(gy + 1, gh - 1)

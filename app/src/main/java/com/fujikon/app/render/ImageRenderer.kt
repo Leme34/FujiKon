@@ -1,6 +1,7 @@
 package com.fujikon.app.render
 
 import android.graphics.Bitmap
+import android.util.LruCache
 import com.fujikon.app.data.CreativeFilter
 import com.fujikon.app.data.EditAdjustments
 import com.fujikon.app.data.EditCrop
@@ -52,6 +53,14 @@ open class ImageRenderer {
      */
     var parallelRowsEnabled: Boolean = true
 
+    /**
+     * 最近 4 套点链的 24bit 精确缓存（每套 4MB），跨帧复用。
+     * key 为 [Plan.fingerprint]，覆盖全部影响点链的字段，避免任何错误复用。
+     */
+    private val pointChainCaches = object : LruCache<Long, PointChainCache>(4) {
+        override fun sizeOf(key: Long, value: PointChainCache): Int = 1
+    }
+
     open suspend fun render(source: Bitmap, preset: Preset, forExport: Boolean): Bitmap {
         val job = currentCoroutineContext()[Job]
         val width = source.width
@@ -99,23 +108,19 @@ open class ImageRenderer {
         // 用各自选区 region 把磨皮/美白严格限制在选区内。
         LocalMaskRenderer.applyLocalPortrait(pixels, width, height, localLayers, job)
 
-        // 1.6.110 核心提速：processRows 的全部算子都是「逐像素点算子」
-        // （不依赖坐标、不读邻域），可完全烘焙成一张 3D 颜色查找表。
-        // 大图（预览/导出）只跑一遍三线性插值，取代原先十几趟全帧乘加；
-        // 烘焙基准直接调用同一个 processRows，逐位等价；并做精度自检，
-        // 一旦插值误差超过肉眼不可见阈值就自动回退精确路径，画质绝不劣化。
-        val framePixels = width.toLong() * height
-        val baked = if (parallelRowsEnabled && framePixels >= BAKED_LUT_MIN_PIXELS &&
-            !plan.isSimpleFilmPass()
-        ) {
-            bakePointChainLut(
-                plan,
-                if (framePixels >= BAKED_HIRES_PIXELS) BAKED_LUT_SIZE_HI else BAKED_LUT_SIZE_LO
-            )
+        // 1.6.111 核心提速：processRows 的全部算子都是逐像素点算子，直接以
+        // 24bit 输入色值为 key 缓存「精确求值结果」（不是 3D LUT 插值近似），
+        // 并按 Plan 指纹跨帧复用。真实照片色值种类远少于像素数，命中后一次
+        // 原子读替代整条点链；零量化误差、零烘焙开销、零自检浪费。
+        val pointCache = if (parallelRowsEnabled) {
+            val key = plan.fingerprint()
+            pointChainCaches.get(key) ?: PointChainCache(plan).also {
+                pointChainCaches.put(key, it)
+            }
         } else null
-        if (baked != null) {
+        if (pointCache != null) {
             parallelRows(height) { from, to ->
-                processRowsBaked(pixels, width, from, to, baked, job)
+                processRowsCached(pixels, width, from, to, pointCache, job)
             }
         } else {
             parallelRows(height) { from, to ->
@@ -498,6 +503,42 @@ open class ImageRenderer {
                 shadowTint <= 0.001f && abs(vibrance) <= 0.001f && filter == null &&
                 !monochrome && abs(saturation - 1f) <= 0.001f && hueMatrix == null &&
                 blenderLut == null && gradingLut == null
+
+        /** 覆盖全部影响逐像素点链的字段，供 24bit 精确缓存跨帧安全复用。 */
+        fun fingerprint(): Long {
+            var h = 0x6A09E667F3BCC908L
+            h = hashArr(h, lut)
+            h = hashArr(h, filmToneLut)
+            h = hashBits(h, if (filmChainIdentity) 1 else 0)
+            channelLuts?.forEach { h = hashArr(h, it) }
+            h = hashBits(h, saturation.toBits())
+            h = hashArr(h, hueMatrix)
+            h = hashBits(h, if (monochrome) 1 else 0)
+            h = hashArr(h, monoWeights)
+            h = hashArr(h, toningTint)
+            h = hashBits(h, toningStrength.toBits())
+            h = hashArr(h, blenderLut)
+            h = hashArr(h, gradingLut)
+            h = hashArr(h, adjustToneLut)
+            h = hashArr(h, whiteBalance)
+            h = hashBits(h, vibrance.toBits())
+            h = hashArr(h, hsl)
+            h = hashBits(h, shadowTint.toBits())
+            val f = filter
+            if (f != null) {
+                h = hashArr(h, f.toneLut)
+                h = hashArr(h, f.whiteBalance)
+                h = hashBits(h, f.vibrance.toBits())
+                h = hashBits(h, f.saturation.toBits())
+                h = hashBits(h, f.monochrome.toBits())
+                h = hashArr(h, f.shadowTint)
+                h = hashArr(h, f.highlightTint)
+                h = hashBits(h, f.splitStrength.toBits())
+            } else {
+                h = hashBits(h, 0)
+            }
+            return h
+        }
     }
 
     private class FilterPlan(
@@ -923,15 +964,16 @@ open class ImageRenderer {
 
     // -------------------------------------------------------------- pixels
 
-    private fun processRows(
-        pixels: IntArray,
-        width: Int,
-        from: Int,
-        to: Int,
+    /**
+     * 精确点算子链求值（纯函数，零对象分配，hslScratch 由调用方复用）。
+     * [processRows] 与 [PointChainCache] 共用这同一实现，保证缓存路径与
+     * 精确路径逐像素逐位完全一致，不存在任何插值或量化误差。
+     */
+    private fun evaluatePointChain(
         plan: Plan,
-        job: Job?
-    ) {
-        val hslScratch = FloatArray(3)
+        color: Int,
+        hslScratch: FloatArray
+    ): Int {
         val low = plan.lut
         val channels = plan.channelLuts
         val redLut = channels?.get(0) ?: low
@@ -955,15 +997,9 @@ open class ImageRenderer {
         val filmSampler = plan.filmSampler
         val filmChainIdentity = plan.filmChainIdentity
 
-        for (y in from until to) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
-            var index = y * width
-            val end = index + width
-            while (index < end) {
-                val color = pixels[index]
-                var r: Int
-                var g: Int
-                var b: Int
+        var r: Int
+        var g: Int
+        var b: Int
                 if (filmLut != null) {
                     // Dazz 富士 3D LUT：影调/色相分离/肤色保护已全部烘进映射，
                     // 一次三线性插值取代整条 1D 预设颜色链。用户调整在其后叠加。
@@ -1216,171 +1252,69 @@ open class ImageRenderer {
                     }
                 }
 
-                pixels[index] = pack(r, g, b)
+        return pack(r, g, b)
+    }
+
+    private fun processRows(
+        pixels: IntArray,
+        width: Int,
+        from: Int,
+        to: Int,
+        plan: Plan,
+        job: Job?
+    ) {
+        val hslScratch = FloatArray(3)
+        for (y in from until to) {
+            if ((y and 0x07) == 0) checkCancelled(job)
+            var index = y * width
+            val end = index + width
+            while (index < end) {
+                pixels[index] = evaluatePointChain(plan, pixels[index], hslScratch)
                 index++
             }
         }
     }
 
-    // ------------------------------------------------- baked point chain
+    // ------------------------------------------------- exact 24bit cache
 
     /**
-     * 由真实点算子链烘焙出的 3D 颜色查找表（RGB 各 [size] 格，三线性插值）。
-     * 每个格点存放 0..255 的 RGB 浮点值，避免格点量化叠加误差。
+     * 24bit 输入色值 → 精确点链结果的直接映射缓存（4MB）。
+     *
+     * 1.6.111：彻底取代 3D LUT 烘焙 + 精度自检。真实照片的色值种类远少于
+     * 像素数，命中后一次原子读即得精确结果（不是插值近似），零画质损失；
+     * 未命中时调用 [evaluatePointChain] 精确求值并回填。缓存按 Plan 指纹
+     * 跨帧复用，撤销/重做/来回微调几乎全命中。
+     * 并发写不同槽安全：同一槽若被多线程同时回填，写入的是同一确定值。
      */
-    private inner class PointChainLut(
-        val size: Int,
-        val data: FloatArray
-    ) {
-        private val gIndex = IntArray(256)
-        private val gFrac = FloatArray(256)
-        /**
-         * 24bit 色值 → 结果的直接映射缓存（4MB）。真实照片（尤其 JPEG）
-         * 的色值种类远少于像素数，命中后一次原子读替代整段三线性插值，
-         * 让烘焙路径即便对「单一 3D LUT 预设」也不慢于原有精确路径。
-         */
+    private inner class PointChainCache(val plan: Plan) {
         private val cache = LongArray(1 shl 19)
+        private val scratch = ThreadLocal.withInitial { FloatArray(3) }
 
-        init {
-            val scale = (size - 1) / 255f
-            for (i in 0 until 256) {
-                val f = i * scale
-                val idx = f.toInt().coerceAtMost(size - 2)
-                gIndex[i] = idx
-                gFrac[i] = f - idx
-            }
-        }
-
-        fun sample(r: Int, g: Int, b: Int): Int {
-            val key = (r shl 16) or (g shl 8) or b
+        fun sample(color: Int): Int {
+            val key = color and 0xFFFFFF
             val slot = ((key * -1640531527) ushr 13) and (cache.size - 1)
             val cached = cache[slot]
             if (((cached ushr 32).toInt() - 1) == key) return cached.toInt()
-            val value = interpolate(r, g, b)
+            val value = evaluatePointChain(plan, key, scratch.get()!!)
             cache[slot] = ((key + 1).toLong() shl 32) or (value.toLong() and 0xFFFFFFFFL)
             return value
         }
-
-        /** 三线性插值，逐通道返回打包后的 ARGB。 */
-        private fun interpolate(r: Int, g: Int, b: Int): Int {
-            val x0 = gIndex[r]; val y0 = gIndex[g]; val z0 = gIndex[b]
-            val fx = gFrac[r]; val fy = gFrac[g]; val fz = gFrac[b]
-            val s = size
-            val s2 = s * s
-            val w = 1f - fz
-            val base = (z0 * s2 + y0 * s + x0) * 3
-            val baseX = base + 3
-            val baseY = base + s * 3
-            val baseXY = baseY + 3
-            // z0 平面
-            val r00 = data[base] + (data[baseX] - data[base]) * fx
-            val r10 = data[baseY] + (data[baseXY] - data[baseY]) * fx
-            val g00 = data[base + 1] + (data[baseX + 1] - data[base + 1]) * fx
-            val g10 = data[baseY + 1] + (data[baseXY + 1] - data[baseY + 1]) * fx
-            val b00 = data[base + 2] + (data[baseX + 2] - data[base + 2]) * fx
-            val b10 = data[baseY + 2] + (data[baseXY + 2] - data[baseY + 2]) * fx
-            // z0+1 平面
-            val z1 = base + s2 * 3
-            val z1X = z1 + 3
-            val z1Y = z1 + s * 3
-            val z1XY = z1Y + 3
-            val r01 = data[z1] + (data[z1X] - data[z1]) * fx
-            val r11 = data[z1Y] + (data[z1XY] - data[z1Y]) * fx
-            val g01 = data[z1 + 1] + (data[z1X + 1] - data[z1 + 1]) * fx
-            val g11 = data[z1Y + 1] + (data[z1XY + 1] - data[z1Y + 1]) * fx
-            val b01 = data[z1 + 2] + (data[z1X + 2] - data[z1 + 2]) * fx
-            val b11 = data[z1Y + 2] + (data[z1XY + 2] - data[z1Y + 2]) * fx
-
-            val rr = (r00 + (r10 - r00) * fy) * w + (r01 + (r11 - r01) * fy) * fz
-            val gg = (g00 + (g10 - g00) * fy) * w + (g01 + (g11 - g01) * fy) * fz
-            val bb = (b00 + (b10 - b00) * fy) * w + (b01 + (b11 - b01) * fy) * fz
-            return pack(rr.roundToInt(), gg.roundToInt(), bb.roundToInt())
-        }
     }
 
-    /**
-     * 调用原始 processRows 在单像素上求值，保证烘焙表与精确路径同源、逐位一致。
-     * 仅构建查找表时使用，不进入每像素热循环。
-     */
-    private fun evaluatePointChain(plan: Plan, r: Int, g: Int, b: Int): Int {
-        val one = intArrayOf(pack(r, g, b))
-        processRows(one, 1, 0, 1, plan, null)
-        return one[0]
-    }
-
-    /**
-     * 烘焙点算子链并做精度自检。自检采样 16³=4096 个覆盖全色域的格点：
-     * 平均绝对误差 <= 0.6 灰阶且最大误差 <= 3 灰阶（肉眼不可见）才采用烘焙表，
-     * 否则返回 null 回退精确路径。这样任何极端参数组合都不会牺牲画质。
-     */
-    private fun bakePointChainLut(plan: Plan, size: Int): PointChainLut? {
-        val data = FloatArray(size * size * size * 3)
-        val step = 255f / (size - 1)
-        var idx = 0
-        for (bi in 0 until size) {
-            val bv = (bi * step).roundToInt()
-            for (gi in 0 until size) {
-                val gv = (gi * step).roundToInt()
-                for (ri in 0 until size) {
-                    val rv = (ri * step).roundToInt()
-                    val packed = evaluatePointChain(plan, rv, gv, bv)
-                    data[idx++] = ((packed shr 16) and 0xFF).toFloat()
-                    data[idx++] = ((packed shr 8) and 0xFF).toFloat()
-                    data[idx++] = (packed and 0xFF).toFloat()
-                }
-            }
-        }
-        val lut = PointChainLut(size, data)
-        // 24³ = 13824 个覆盖全色域的格点校验，步长 11 灰阶，足以抓住 HSL /
-        // 硬钳制等强非线性处的插值偏差。仅当平均误差 <= 0.35 灰阶且最大 <= 2
-        // 灰阶（远低于肉眼可辨阈值）才采用烘焙表，否则回退精确路径。
-        var sumErr = 0f
-        var maxErr = 0f
-        var count = 0
-        for (b in 0..255 step 11) {
-            for (g in 0..255 step 11) {
-                for (r in 0..255 step 11) {
-                    val exact = evaluatePointChain(plan, r, g, b)
-                    val approx = lut.sample(r, g, b)
-                    val err = max(
-                        abs(((exact shr 16) and 0xFF) - ((approx shr 16) and 0xFF)),
-                        max(
-                            abs(((exact shr 8) and 0xFF) - ((approx shr 8) and 0xFF)),
-                            abs((exact and 0xFF) - (approx and 0xFF))
-                        )
-                    ).toFloat()
-                    sumErr += err
-                    if (err > maxErr) maxErr = err
-                    count++
-                }
-            }
-        }
-        // 预览 65³（每 4 灰阶）放宽到 avg<=0.55/max<=2；导出 129³（每 2 灰阶）
-        // 严控到 avg<=0.30/max<=1，保证成片误差不超过 1 灰阶（远低于 JPEG95 噪声）。
-        val avgLimit = if (size >= BAKED_LUT_SIZE_HI) 0.30f else 0.55f
-        val maxLimit = if (size >= BAKED_LUT_SIZE_HI) 1f else 2f
-        return lut.takeIf { sumErr / count <= avgLimit && maxErr <= maxLimit }
-    }
-
-    private fun processRowsBaked(
+    private fun processRowsCached(
         pixels: IntArray,
         width: Int,
         from: Int,
         to: Int,
-        lut: PointChainLut,
+        cache: PointChainCache,
         job: Job?
     ) {
         for (y in from until to) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             var index = y * width
             val end = index + width
             while (index < end) {
-                val color = pixels[index]
-                pixels[index] = lut.sample(
-                    (color shr 16) and 0xFF,
-                    (color shr 8) and 0xFF,
-                    color and 0xFF
-                )
+                pixels[index] = cache.sample(pixels[index])
                 index++
             }
         }
@@ -1422,7 +1356,7 @@ open class ImageRenderer {
         val textureRadius = plan.textureRadius
 
         for (y in fromRow until toRow) {
-            if ((y and 0x0F) == 0) checkCancelled(job)
+            if ((y and 0x07) == 0) checkCancelled(job)
             var i = y * width
             for (x in 0 until width) {
                 val center = (luma[i].toInt() and 0xFF).toFloat()
@@ -1623,11 +1557,20 @@ open class ImageRenderer {
         private const val GRADING_BINS = 1024
         /** 低于此行数不并行：协程调度开销会大于像素计算收益（缩略图/小图）。 */
         private const val PARALLEL_MIN_ROWS = 96
-        /** 低于此像素数不烘焙 3D LUT：小图构建成本大于收益，直接走精确路径。 */
-        private const val BAKED_LUT_MIN_PIXELS = 1_200_000L
-        /** 预览用 65³ 网格（每 4 灰阶一格），导出用 129³（每 2 灰阶一格）。 */
-        private const val BAKED_LUT_SIZE_LO = 65
-        private const val BAKED_LUT_SIZE_HI = 129
-        private const val BAKED_HIRES_PIXELS = 6_000_000L
+        /** FNV-1a 64bit 混合，供 [Plan.fingerprint] 计算点链缓存键。 */
+        internal fun hashBits(h0: Long, bits: Int): Long =
+            (h0 xor (bits.toLong() and 0xFFFFFFFFL)) * 0x100000001b3L
+
+        internal fun hashArr(h0: Long, arr: IntArray?): Long {
+            var h = hashBits(h0, arr?.size ?: -1)
+            if (arr != null) for (v in arr) h = hashBits(h, v)
+            return h
+        }
+
+        internal fun hashArr(h0: Long, arr: FloatArray?): Long {
+            var h = hashBits(h0, arr?.size ?: -1)
+            if (arr != null) for (v in arr) h = hashBits(h, v.toBits())
+            return h
+        }
     }
 }

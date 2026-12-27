@@ -11,9 +11,60 @@ import kotlinx.coroutines.withContext
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import java.io.BufferedInputStream
+import java.io.InputStream
 
 /** Decodes gallery images with EXIF rotation applied and sane memory limits. */
 object BitmapLoader {
+
+    /** 头部解析 + BufferedInputStream mark 上限：256KB，足以覆盖绝大多数相机 EXIF。 */
+    private const val HEADER_MARK_LIMIT = 256 * 1024
+
+    /**
+     * 单次打开 URI 流完成「轻量头部解析 + 位图解码」。
+     * JPEG 一次打开即可拿到尺寸/方向并 reset 解码；非 JPEG 或 reset 失败时
+     * 回退到 ExifInterface / decodeBounds 兼容路径，输出语义完全一致。
+     */
+    private fun <T> openWithHeader(
+        context: Context,
+        uri: Uri,
+        block: (InputStream, JpegHeaderReader.Info?) -> T?
+    ): T? {
+        val first = context.contentResolver.openInputStream(uri) ?: return null
+        first.use { raw ->
+            val buffered = BufferedInputStream(raw, 64 * 1024)
+            buffered.mark(HEADER_MARK_LIMIT)
+            val header = JpegHeaderReader.read(buffered)
+            if (header != null) {
+                try {
+                    buffered.reset()
+                    return block(buffered, header)
+                } catch (_: Exception) {
+                    // reset 失败：落入下方兼容路径
+                }
+            }
+            val fallback = context.contentResolver.openInputStream(uri) ?: return null
+            return fallback.use { block(it, null) }
+        }
+    }
+
+    /** 按目标最长边计算 inSampleSize 与密度精调，保证不过度解码也不放大。 */
+    private fun decodeOptions(decodedLongest: Int, maxDimension: Int): BitmapFactory.Options {
+        var sample = 1
+        while (decodedLongest / (sample * 2) >= maxDimension) sample *= 2
+        val sampledLongest = decodedLongest / sample
+        val densityBase = 1000
+        val targetDensity = if (sampledLongest > maxDimension) {
+            (densityBase.toFloat() * maxDimension / sampledLongest).roundToInt().coerceAtLeast(1)
+        } else densityBase
+        return BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = true
+            inDensity = densityBase
+            inTargetDensity = targetDensity
+        }
+    }
 
     /**
      * 预览解码（1.6.67 性能重写）。
@@ -35,56 +86,40 @@ object BitmapLoader {
     suspend fun decodePreview(context: Context, uri: Uri, maxDimension: Int = 1800): Bitmap? =
         withContext(Dispatchers.IO) {
             runCatching {
-                val orientation = readOrientation(context, uri)
-                val bounds = readBounds(context, uri) ?: return@runCatching null
-                // 长边不随 90° 旋转改变（只是宽高互换），故直接用解码坐标的长边。
-                val decodedLongest = max(bounds.first, bounds.second)
-                // 取「解码后最长边仍 >= maxDimension」的最小 2 的幂：既不过度
-                // 解码，也保证后续是缩小而非放大（放大才会发糊）。
-                var sample = 1
-                while (decodedLongest / (sample * 2) >= maxDimension) sample *= 2
-
-                // 1.6.70：上面公式对「长边在 1×~2× 上限之间」的常见手机原图
-                // （3024/4032/4608，8~16MP）仍会算出 sample=1，从而把整张原图
-                // 全分辨率解码成 ARGB（一张 12MP≈48MB），再叠加旋转拷贝 + 缩放
-                // 拷贝，在低内存真机上引发剧烈 GC 抖动 —— 这就是「打开/套用转
-                // 一分钟」的真正根因。这里让解码器用 inDensity/inTargetDensity
-                // 在**同一次解码**里直接缩到目标尺寸，不再先分配全分辨率位图。
-                val sampledLongest = decodedLongest / sample
-                val densityBase = 1000
-                // 仅当采样后仍超过上限才缩小；永不放大（放大只会发糊）。
-                val targetDensity = if (sampledLongest > maxDimension) {
-                    (densityBase.toFloat() * maxDimension / sampledLongest)
-                        .roundToInt().coerceAtLeast(1)
-                } else densityBase
-                val options = BitmapFactory.Options().apply {
-                    inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                    inScaled = true
-                    inDensity = densityBase
-                    inTargetDensity = targetDensity
+                // 1.6.111：JPEG 一次打开流完成「头部读方向/尺寸 → reset → 解码」，
+                // 不再为方向与 bounds 额外打开两次大文件流。
+                openWithHeader(context, uri) { stream, header ->
+                    val orientation = header?.orientation ?: readOrientation(context, uri)
+                    // 长边不随 90° 旋转改变（只是宽高互换），故直接用解码坐标的长边。
+                    val decodedLongest = if (header != null) {
+                        max(header.width, header.height)
+                    } else {
+                        val b = readBounds(context, uri) ?: return@openWithHeader null
+                        max(b.first, b.second)
+                    }
+                    val decoded = BitmapFactory.decodeStream(
+                        stream, null, decodeOptions(decodedLongest, maxDimension)
+                    ) ?: return@openWithHeader null
+                    finishDecoded(decoded, orientation, maxDimension)
                 }
-                val decoded = context.contentResolver.openInputStream(uri)?.use {
-                    BitmapFactory.decodeStream(it, null, options)
-                } ?: return@runCatching null
-                // 密度缩放已让解码一步到位到目标附近；旋转仍走经过验证的两步法，
-                // 避免 createBitmap(matrix) 在部分 Bitmap 实现上产生无效位图。
-                // 下面的 createScaledBitmap 仅作兜底：个别解码器忽略 density 缩放时
-                // 才需要真正缩放，绝大多数情况下 longest<=maxDimension 直接跳过。
-                val oriented = applyOrientation(decoded, orientation)
-                val longest = max(oriented.width, oriented.height)
-                val result = if (longest > maxDimension) {
-                    val scale = maxDimension.toFloat() / longest
-                    Bitmap.createScaledBitmap(
-                        oriented,
-                        (oriented.width * scale).roundToInt().coerceAtLeast(1),
-                        (oriented.height * scale).roundToInt().coerceAtLeast(1),
-                        true
-                    ).also { if (it !== oriented) oriented.recycle() }
-                } else oriented
-                result
             }.getOrNull()
         }
+
+    private fun finishDecoded(decoded: Bitmap, orientation: Int, maxDimension: Int): Bitmap {
+        val oriented = applyOrientation(decoded, orientation)
+        val longest = max(oriented.width, oriented.height)
+        // 密度缩放已让解码一步到位到目标附近；旋转走经过验证的两步法，
+        // 这里的 createScaledBitmap 仅作个别解码器忽略 density 缩放时的兜底。
+        return if (longest > maxDimension) {
+            val scale = maxDimension.toFloat() / longest
+            Bitmap.createScaledBitmap(
+                oriented,
+                (oriented.width * scale).roundToInt().coerceAtLeast(1),
+                (oriented.height * scale).roundToInt().coerceAtLeast(1),
+                true
+            ).also { if (it !== oriented) oriented.recycle() }
+        } else oriented
+    }
 
     suspend fun decodeFull(context: Context, uri: Uri, maxPixels: Long = maxExportPixels()): Bitmap? =
         withContext(Dispatchers.IO) {
@@ -128,30 +163,20 @@ object BitmapLoader {
         // （吞掉会把「内存不足」误报为「无法读取照片」并放弃保真降级）。
         // 其余解码异常仍按既有语义返回 null。
         try {
-            val orientation = readOrientation(context, uri)
-            val bounds = readBounds(context, uri) ?: return@withContext null
-            val longest = max(bounds.first, bounds.second)
-            // 采样后最长边仍 >= 上限的最小 2 的幂；长图不会一次解到全分辨率。
-            var sample = 1
-            while (longest / (sample * 2) >= maxLongest) sample *= 2
-            val sampledLongest = longest / sample
-            val densityBase = 1000
-            // 采样后仍超过上限时用密度精调到上限；否则保持原样（不放大）。
-            val targetDensity = if (sampledLongest > maxLongest) {
-                (densityBase.toFloat() * maxLongest / sampledLongest)
-                    .roundToInt().coerceAtLeast(1)
-            } else densityBase
-            val options = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inScaled = true
-                inDensity = densityBase
-                inTargetDensity = targetDensity
+            // 1.6.111：一次打开流完成头部解析 + 解码，导出 20M 原图省去两次流打开。
+            openWithHeader(context, uri) { stream, header ->
+                val orientation = header?.orientation ?: readOrientation(context, uri)
+                val longest = if (header != null) {
+                    max(header.width, header.height)
+                } else {
+                    val b = readBounds(context, uri) ?: return@openWithHeader null
+                    max(b.first, b.second)
+                }
+                val decoded = BitmapFactory.decodeStream(
+                    stream, null, decodeOptions(longest, maxLongest)
+                ) ?: return@openWithHeader null
+                applyOrientation(decoded, orientation)
             }
-            val decoded = context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, options)
-            } ?: return@withContext null
-            applyOrientation(decoded, orientation)
         } catch (e: OutOfMemoryError) {
             throw e
         } catch (e: Exception) {

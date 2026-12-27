@@ -47,6 +47,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -723,6 +724,9 @@ class EditorViewModel(
      * 可见，彻底消除竞态。
      */
     internal val previewMaxDimension: Int = computePreviewMaxDimension()
+
+    /** 快速预览尾随节流窗口（毫秒）；纯 JVM 单测可置 0 关闭虚拟时钟等待。 */
+    internal var fastPreviewThrottleMs: Long = 35L
 
     sealed interface AiEditState {
         data object Idle : AiEditState
@@ -1649,9 +1653,15 @@ class EditorViewModel(
         val snapshot = _state.value
         val photo = snapshot.currentPhoto ?: return
         val preset = snapshot.currentPreset ?: return
+        val normalized = adjustments.normalized()
+        // 尾随节流：一次 pointer 事件序列会发射几十次，旧任务在 delay 期即被
+        // 取消、完全不进入像素计算；每个 35ms 窗口只渲染最新一组参数，避免
+        // 多个全帧渲染在后台堆积争抢 CPU 造成的「越拖越卡」。
         renderJob?.cancel()
         val generation = ++renderGeneration
         renderJob = viewModelScope.launch {
+            if (fastPreviewThrottleMs > 0L) delay(fastPreviewThrottleMs)
+            if (generation != renderGeneration) return@launch
             withContext<Unit>(renderDispatcher) {
                 try {
                     ensureActive()
