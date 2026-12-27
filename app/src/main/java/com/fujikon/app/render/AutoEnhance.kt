@@ -102,7 +102,30 @@ class ImageStats internal constructor(
      */
     val redHistogram: IntArray = IntArray(0),
     val greenHistogram: IntArray = IntArray(0),
-    val blueHistogram: IntArray = IntArray(0)
+    val blueHistogram: IntArray = IntArray(0),
+    // ---- 1.6.113 四维智能优化统计（分位数 / 白平衡 / 八段色彩 / 局部层次） ----
+    /** Luma percentiles for the quantile-anchored master tone curve. */
+    val p10: Float = 0f,
+    val p25: Float = 0f,
+    val p75: Float = 0f,
+    val p90: Float = 0f,
+    /** Grey-world channel gains relative to green (1 = balanced). */
+    val grayWorldR: Float = 1f,
+    val grayWorldB: Float = 1f,
+    /** Near-neutral anchor gains relative to green (1 = balanced). */
+    val neutralGainR: Float = 1f,
+    val neutralGainB: Float = 1f,
+    /** Eight HSL bands aligned with ImageRenderer.BAND_CENTERS. */
+    val bandCoverage: FloatArray = FloatArray(0),
+    val bandSaturation: FloatArray = FloatArray(0),
+    val bandLuma: FloatArray = FloatArray(0),
+    /** Local gradient energy / global contrast — low means "flat / hazy". */
+    val localContrast: Float = 0f,
+    /** Mean luma of skin-like pixels (falls back to meanLuma). */
+    val skinLuma: Float = 0f,
+    /** Mean chroma of dark / bright pixels, driving split-toning. */
+    val shadowChroma: Float = 0f,
+    val highlightChroma: Float = 0f
 ) {
     val spread: Float get() = p95 - p5
     val dynamicRange: Float get() = p99 - p1
@@ -283,6 +306,18 @@ object AutoEnhance {
         var darkWarmSum = 0f
         var brightCount = 0
         var blownWhite = 0
+        // ---- 1.6.113 four-dimensional evidence (single pass, O(1)/pixel) ----
+        val bandCount = IntArray(8)
+        val bandSatSum = FloatArray(8)
+        val bandLumaSum = FloatArray(8)
+        val centers = floatArrayOf(0f, 30f, 60f, 120f, 180f, 240f, 280f, 320f)
+        var gwR = 0f
+        var gwG = 0f
+        var gwB = 0f
+        var gwCount = 0
+        var skinLumaSum = 0f
+        var shadowChromaSum = 0f
+        var highlightChromaSum = 0f
 
         for (i in pixels.indices) {
             val px = pixels[i]
@@ -330,6 +365,14 @@ object AutoEnhance {
             if (l < 0.40f) {
                 darkCount++
                 darkWarmSum += rf - bf
+                shadowChromaSum += chroma
+            }
+            if (l > 0.72f) highlightChromaSum += chroma
+            if (l > 0.06f && l < 0.96f && chroma > 0.05f) {
+                gwR += rf * rf
+                gwG += gf * gf
+                gwB += bf * bf
+                gwCount++
             }
             if (chroma > 0.05f) {
                 // Green family: green dominates, includes deep green and teal.
@@ -337,7 +380,33 @@ object AutoEnhance {
                 // Warm yellow / orange: red dominates, blue is clearly lower.
                 if (rf > bf * 1.10f && rf >= gf * 0.96f) warmCount++
                 // Skin: red > green > blue, moderate chroma, mid luma.
-                if (rf > gf && gf > bf && rf - bf < 0.45f && l > 0.22f && l < 0.88f) skinCount++
+                if (rf > gf && gf > bf && rf - bf < 0.45f && l > 0.22f && l < 0.88f) {
+                    skinCount++
+                    skinLumaSum += l
+                }
+                // Eight HSL bands, matching ImageRenderer.BAND_CENTERS.
+                if (chroma > 0.055f && l > 0.06f && l < 0.96f) {
+                    val hue = when (max(rf, max(gf, bf))) {
+                        rf -> ((gf - bf) / chroma + if (gf < bf) 6f else 0f) * 60f
+                        gf -> ((bf - rf) / chroma + 2f) * 60f
+                        else -> ((rf - gf) / chroma + 4f) * 60f
+                    }
+                    var best = 0
+                    var bestDist = 360f
+                    for (b in 0 until 8) {
+                        var d = abs(hue - centers[b])
+                        if (d > 180f) d = 360f - d
+                        if (d < bestDist) {
+                            bestDist = d
+                            best = b
+                        }
+                    }
+                    if (bestDist < 52f) {
+                        bandCount[best]++
+                        bandSatSum[best] += (mx - mn) / (1f - abs(2f * l - 1f)).coerceAtLeast(1e-6f)
+                        bandLumaSum[best] += l
+                    }
+                }
             }
         }
 
@@ -395,6 +464,16 @@ object AutoEnhance {
             return 1f
         }
 
+        val bandCov = FloatArray(8) { bandCount[it] / total }
+        val bandSat = FloatArray(8) { i ->
+            if (bandCount[i] > 0) (bandSatSum[i] / bandCount[i]).coerceIn(0f, 1f) else 0f
+        }
+        val bandLum = FloatArray(8) { i ->
+            if (bandCount[i] > 0) bandLumaSum[i] / bandCount[i] else 0f
+        }
+        val gwr = (gwG / max(gwR, 1e-5f)).coerceIn(0.5f, 2f)
+        val gwb = (gwG / max(gwB, 1e-5f)).coerceIn(0.5f, 2f)
+
         return ImageStats(
             bins = HIST_BINS,
             red = normalise(r),
@@ -430,7 +509,22 @@ object AutoEnhance {
             blownWhiteClip = blownWhite / total,
             redHistogram = r,
             greenHistogram = g,
-            blueHistogram = b
+            blueHistogram = b,
+            p10 = percentile(0.10f),
+            p25 = percentile(0.25f),
+            p75 = percentile(0.75f),
+            p90 = percentile(0.90f),
+            grayWorldR = gwr,
+            grayWorldB = gwb,
+            neutralGainR = (neutralG / max(neutralR, 0.01f)).coerceIn(0.5f, 2f),
+            neutralGainB = (neutralG / max(neutralB, 0.01f)).coerceIn(0.5f, 2f),
+            bandCoverage = bandCov,
+            bandSaturation = bandSat,
+            bandLuma = bandLum,
+            localContrast = detail / max(stdL, 0.02f),
+            skinLuma = if (skinCount > 0) skinLumaSum / skinCount else meanL,
+            shadowChroma = if (darkCount > 0) shadowChromaSum / darkCount else 0f,
+            highlightChroma = if (brightCount > 0) highlightChromaSum / brightCount else 0f
         )
     }
 
@@ -577,7 +671,7 @@ object AutoEnhance {
     }
 
     /** Linear 0..1 ramp — the backbone of "follow the photo, no fixed values". */
-    private fun ramp(value: Float, lo: Float, hi: Float): Float =
+    internal fun ramp(value: Float, lo: Float, hi: Float): Float =
         ((value - lo) / (hi - lo)).coerceIn(0f, 1f)
 
     /**
@@ -718,7 +812,7 @@ object AutoEnhance {
      * then the master curve in display space) so the engine can predict the
      * result of its own adjustments without rendering a full bitmap.
      */
-    private fun adjustmentLut(exposure: Float, curve: ToneCurve?): FloatArray {
+    internal fun adjustmentLut(exposure: Float, curve: ToneCurve?): FloatArray {
         val exp = Math.pow(2.0, exposure.toDouble()).toFloat()
         val useExp = abs(exposure) > 0.001f
         return FloatArray(256) { i ->
@@ -729,7 +823,7 @@ object AutoEnhance {
         }
     }
 
-    private data class Predicted(
+    internal data class Predicted(
         val mean: Float,
         val std: Float,
         val p5: Float,
@@ -739,7 +833,7 @@ object AutoEnhance {
         val highClip: Float
     )
 
-    private fun predictStats(hist: IntArray, lut: FloatArray): Predicted {
+    internal fun predictStats(hist: IntArray, lut: FloatArray): Predicted {
         val mapped = IntArray(256)
         for (i in 0 until 256) {
             mapped[lut[i].roundToInt().coerceIn(0, 255)] += hist[i]
@@ -873,7 +967,7 @@ object AutoEnhance {
 
     // ------------------------------------------------------------- zoned pass
 
-    private const val AUTO_PREFIX = "auto:"
+    internal const val AUTO_PREFIX = "auto:"
 
     /**
      * Zoned auto-enhance: the proven global curve solver stays primary, and a
@@ -1159,20 +1253,108 @@ object AutoEnhance {
         provider: SegmentationProvider = HeuristicSegmentationProvider,
         personEvidence: PersonEvidence? = null,
         scene: SceneEvidence? = null
-    ): AutoEnhanceResult = optimize(
+    ): AutoEnhanceResult = optimizeSmart(
         source = source,
-        // 1.6.53：取消「先套用通透胶片滤镜」。闭环渲染基准不含任何预设
-        // LUT / 配方，一键优化只产出可撤销的普通调节参数。
-        basePreset = Preset.none(),
         current = current,
-        provider = provider,
         renderer = renderer,
-        // 不能用 ::enrichOneTap 函数引用（带默认值的形参会让引用变成多参
-        // 类型）；用 lambda 把本次识别结果固定传入闭环的 seed。
-        seedTransform = { seed, stats, cur ->
-            enrichOneTap(seed, stats, cur, personEvidence, scene)
-        }
+        provider = provider,
+        personEvidence = personEvidence,
+        scene = scene
     )
+
+    /**
+     * 1.6.113：与 [optimizeOneTap] 共用同一四维求解种子（不跑渲染闭环），
+     * 供直方图卡片显示「检测到的问题 / 建议一键优化」。提示与按钮结论一致。
+     */
+    fun suggestOneTapHint(
+        source: Bitmap?,
+        stats: ImageStats,
+        current: EditAdjustments = EditAdjustments.Neutral,
+        personEvidence: PersonEvidence? = null,
+        scene: SceneEvidence? = null,
+        provider: SegmentationProvider = HeuristicSegmentationProvider
+    ): AutoEnhanceResult {
+        val core = SmartAutoGrade.solve(stats, current, scene)
+        val zoned = SmartAutoGrade.solveZones(source, stats, core.adjustments, provider)
+            .copy(findings = core.findings)
+        return enrichOneTap(zoned, stats, current, personEvidence, scene)
+    }
+
+    /**
+     * 四维一键优化闭环：分位数曲线 + 局部层次 + 融合白平衡 + 八色带色彩求得绝对
+     * 种子，再在真实渲染的小图上迭代验证「不过曝 / 不死黑 / 不发灰 / 不偏色 /
+     * 不洗白 / 不压平」，只回退越界的参数，绝不累积漂移。
+     */
+    private suspend fun optimizeSmart(
+        source: Bitmap?,
+        current: EditAdjustments,
+        renderer: ImageRenderer,
+        provider: SegmentationProvider,
+        personEvidence: PersonEvidence?,
+        scene: SceneEvidence?
+    ): AutoEnhanceResult {
+        if (source == null || source.isRecycled || source.width <= 0 || source.height <= 0) {
+            return AutoEnhanceResult(current, emptyList(), "无预览，无法优化", false)
+        }
+        val stats = analyse(source)
+            ?: return AutoEnhanceResult(current, emptyList(), "无法分析画面", false)
+        val core = SmartAutoGrade.solve(stats, current, scene)
+        val zoned = SmartAutoGrade.solveZones(source, stats, core.adjustments, provider)
+            .copy(findings = core.findings)
+        val seed = enrichOneTap(zoned, stats, current, personEvidence, scene)
+
+        val probe = probeBitmap(source)
+        var candidate = seed.adjustments
+        var best = candidate
+        var bestDefect = Float.POSITIVE_INFINITY
+        var bestMeasured: ImageStats? = null
+        var iterations = 0
+        var converged = false
+        val trail = ArrayList<Float>(OptimizationStandard.MAX_ITERATIONS)
+
+        for (i in 0 until OptimizationStandard.MAX_ITERATIONS) {
+            iterations = i + 1
+            val rendered = renderer.render(
+                probe,
+                // Crop is composition, not tone: clearing it keeps the probe
+                // independent of rotation. The user's crop is preserved below.
+                Preset.none().copy(adjustments = candidate.copy(crop = EditCrop.Full)),
+                forExport = false
+            )
+            val measured = analyse(rendered) ?: break
+            val d = SmartAutoGrade.defect(measured, stats)
+            trail.add(d)
+            if (SmartAutoGrade.meetsStandard(measured, stats)) {
+                best = candidate
+                bestMeasured = measured
+                converged = true
+                break
+            }
+            val previousDefect = bestDefect
+            if (d < bestDefect) {
+                bestDefect = d
+                best = candidate
+                bestMeasured = measured
+            }
+            if (i >= 2 && d > previousDefect + 0.10f) break
+            if (i == OptimizationStandard.MAX_ITERATIONS - 1) break
+            candidate = SmartAutoGrade.refine(candidate, measured, stats, i)
+        }
+
+        val report = reportOf(
+            iterations, converged, bestMeasured, stats, trail, SmartAutoGrade::defect
+        )
+        val loopTag = if (converged) "闭环${iterations}轮达标" else "闭环${iterations}轮取最优"
+        return AutoEnhanceResult(
+            adjustments = best,
+            findings = seed.findings,
+            summary = if (seed.summary.isBlank()) loopTag else seed.summary + " · " + loopTag,
+            changed = best != current,
+            zones = seed.zones,
+            providerLabel = seed.providerLabel,
+            report = report
+        )
+    }
 
     /**
      * 一键优化的「内容感知增强」层：在纯参数化的全局/分区求解结果上叠加
@@ -1210,7 +1392,7 @@ object AutoEnhance {
             if (scene != null && scene.scene != PhotoScene.OTHER && scene.confidence > 0f) {
                 append(" · ").append(scene.scene.label).append("场景")
             }
-            append(" · 影调氛围 · 光感质感")
+            append(" · 影调层次 · 色调色彩 · 光感质感")
             if (beautyApplied) append(" · 人像美颜美白")
             append("（参数已同步，可二次调整）")
         }
@@ -1227,7 +1409,7 @@ object AutoEnhance {
      * 美食/风景/文档/夜景场景即使人体检测存疑也不美颜（双保险）。未识别到
      * 人体时原样返回用户的设置，绝不覆盖手动编辑。
      */
-    private fun solvePortrait(
+    internal fun solvePortrait(
         stats: ImageStats,
         current: EditAdjustments,
         evidence: PersonEvidence?,
@@ -1257,7 +1439,7 @@ object AutoEnhance {
      * 幅度都很小：一键优化仍是「跟着原片走」的影调求解，场景只做口味
      * 微调，绝不把美食照染成浓艳、把风景照压成灰。
      */
-    private data class SceneStrategy(
+    internal data class SceneStrategy(
         val vibrance: Float = 0f,
         val dehaze: Float = 0f,
         val texture: Float = 0f,
@@ -1266,7 +1448,7 @@ object AutoEnhance {
         val denoise: Float = 0f
     )
 
-    private fun sceneStrategy(scene: PhotoScene?): SceneStrategy? = when (scene) {
+    internal fun sceneStrategy(scene: PhotoScene?): SceneStrategy? = when (scene) {
         // 美食：轻微提鲜艳度与暖调让食物更有食欲，加一点纹理保质感，
         // 绝不做磨皮类柔化（否则食物会发糊）。
         PhotoScene.FOOD -> SceneStrategy(vibrance = 6f, temperature = 3f, texture = 4f)
@@ -1293,7 +1475,7 @@ object AutoEnhance {
      * 结构性编辑（crop / grain / portrait / presetStrength…）不在此列，
      * 完全沿用 seed 已有的值，绝不被场景策略改动。
      */
-    private fun applySceneStrategy(
+    internal fun applySceneStrategy(
         adjustments: EditAdjustments,
         strategy: SceneStrategy
     ): EditAdjustments = adjustments.copy(
@@ -1685,7 +1867,7 @@ object AutoEnhance {
         ).normalized()
     }
 
-    private fun probeBitmap(source: Bitmap): Bitmap {
+    internal fun probeBitmap(source: Bitmap): Bitmap {
         val longest = max(source.width, source.height)
         // Never upscale: enlarging a small frame would interpolate clipped
         // pixels away and make the verification disagree with the real render.
@@ -1705,9 +1887,13 @@ object AutoEnhance {
      * bright pixels"; the retention floors stop the loop from pressing the
      * highlights down until the picture loses its light, colour and depth.
      */
-    private fun meetsStandard(m: ImageStats, ref: ImageStats): Boolean {
+    internal fun meetsStandard(
+        m: ImageStats,
+        ref: ImageStats,
+        minMean: Float = OptimizationStandard.MIN_MEAN
+    ): Boolean {
         val meanFloor = max(
-            OptimizationStandard.MIN_MEAN,
+            minMean,
             ref.meanLuma * OptimizationStandard.MIN_MEAN_RETENTION
         )
         // A genuinely bright original is allowed to STAY bright; only a frame
@@ -1748,12 +1934,16 @@ object AutoEnhance {
      * light scores 0; a grey, flat, desaturated round scores badly even when it
      * has zero clipped pixels.
      */
-    private fun defect(m: ImageStats, ref: ImageStats): Float {
+    internal fun defect(
+        m: ImageStats,
+        ref: ImageStats,
+        minMean: Float = OptimizationStandard.MIN_MEAN
+    ): Float {
         val blown = max(0f, m.blownWhiteClip - OptimizationStandard.MAX_BLOWN_WHITE) / 0.05f
         val hi = max(0f, m.highlightClip - OptimizationStandard.MAX_HIGHLIGHT_CLIP) / 0.12f
         val lo = max(0f, m.shadowClip - OptimizationStandard.MAX_SHADOW_CLIP) / 0.06f
         val meanFloor = max(
-            OptimizationStandard.MIN_MEAN,
+            minMean,
             ref.meanLuma * OptimizationStandard.MIN_MEAN_RETENTION
         )
         val meanCeil = max(OptimizationStandard.MAX_MEAN, ref.meanLuma * 1.02f)
@@ -1785,7 +1975,7 @@ object AutoEnhance {
             flatBright * 2.5f + flat * 1.5f + desat * 2f + dim * 2f
     }
 
-    private fun reportOf(
+    internal fun reportOf(
         iterations: Int,
         converged: Boolean,
         m: ImageStats?,
@@ -1816,7 +2006,7 @@ object AutoEnhance {
      * half). It never lowers overall exposure — that was the main source of the
      * dull, lifeless look — and lifts shadows slightly to keep the frame airy.
      */
-    private fun refine(candidate: EditAdjustments, m: ImageStats, round: Int): EditAdjustments {
+    internal fun refine(candidate: EditAdjustments, m: ImageStats, round: Int): EditAdjustments {
         val decay = 1f / (1f + round * 0.7f)
         var exposure = candidate.exposure
         var contrast = candidate.contrast

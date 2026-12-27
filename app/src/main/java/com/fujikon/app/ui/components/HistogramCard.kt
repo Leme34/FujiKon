@@ -168,9 +168,9 @@ fun HistogramCard(
                 // 与一键优化按钮共用同一套内容感知增强 + 同一次照片理解，
                 // 保证「建议优化」的提示与按钮实际结果一致。
                 val u = understanding ?: PhotoUnderstanding.UNKNOWN
-                val seed = AutoEnhance.suggestZoned(bitmap, stats, currentAdjustments)
-                val enriched = AutoEnhance.enrichOneTap(
-                    seed, stats, currentAdjustments,
+                // 1.6.113：提示与按钮共用四维智能求解种子，结论完全一致。
+                val enriched = AutoEnhance.suggestOneTapHint(
+                    bitmap, stats, currentAdjustments,
                     personEvidence = if (u.beautyAllowed) u.person else null,
                     scene = u.scene
                 )
