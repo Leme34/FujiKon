@@ -90,7 +90,7 @@ class EditorFastPreviewTest {
             settings = settings,
             agnesImageService = AgnesImageService(),
             aiCacheDir = cacheDir
-        ).also { it.fastPreviewThrottleMs = 0L }
+        )
     }
 
     @After

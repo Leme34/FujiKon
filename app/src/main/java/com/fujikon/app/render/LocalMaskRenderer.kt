@@ -435,7 +435,7 @@ object LocalMaskRenderer {
         val meanLuma = meanLumaValue ?: computeMeanLuma(pixels)
 
         for (y in fromRow until toRow) {
-            if ((y and 0x07) == 0) checkCancelled(job)
+            if ((y and 0x0F) == 0) checkCancelled(job)
             val ny = y.toFloat() / (height - 1).coerceAtLeast(1)
             var index = y * width
             for (x in 0 until width) {

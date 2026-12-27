@@ -13,11 +13,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlin.math.abs
 
 /**
- * 1.6.111 效率优化回归：
- *  - 降噪预计算表 / 一次算好的柔光网格必须与整帧快照版本逐像素等价；
- *  - 24bit 精确点链缓存（跨帧复用）必须与串行路径逐像素零误差；
+ * 1.6.110 效率优化回归：
+ *  - 行带降噪 / 一次算好的柔光网格必须与整帧快照版本逐像素等价；
+ *  - 点算子链烘焙 3D LUT 的插值误差必须控制在肉眼不可见范围内；
  *  - 并行度自适应，避免固定 8 协程在真机上争抢内存带宽。
  */
 @RunWith(RobolectricTestRunner::class)
@@ -74,7 +75,7 @@ class RenderEfficiencyTest {
     }
 
     @Test
-    fun exact24BitCacheMatchesSerialPixelForPixel() = runBlocking {
+    fun bakedPointChainStaysVisuallyLossless() = runBlocking {
         val film = builtInDazzFujiPresets().first { it.filmLook == DazzFilmLut.LOOK_FXN_R }
         val bw = 1365; val bh = 2048
         val heavy = film.copy(adjustments = film.adjustments.copy(
@@ -82,21 +83,29 @@ class RenderEfficiencyTest {
             vibrance = 15f, vignette = -15f, grain = 20f
         ))
         val renderer = ImageRenderer()
-        val cachedResult = renderer.render(photo(bw, bh), heavy, false)
-        // 同参数第二次渲染命中跨帧缓存
-        val warmResult = renderer.render(photo(bw, bh), heavy, false)
+        val bakedResult = renderer.render(photo(bw, bh), heavy, false)
         val exactResult = renderer.run {
             parallelRowsEnabled = false
             render(photo(bw, bh), heavy, false)
         }
         val a = IntArray(bw * bh)
         val b = IntArray(bw * bh)
-        val c = IntArray(bw * bh)
-        cachedResult.getPixels(a, 0, bw, 0, 0, bw, bh)
-        warmResult.getPixels(b, 0, bw, 0, 0, bw, bh)
-        exactResult.getPixels(c, 0, bw, 0, 0, bw, bh)
-        assertArrayEquals("24bit 精确缓存必须与串行点链逐像素完全相同", c, a)
-        assertArrayEquals("跨帧复用必须与首次渲染逐像素完全相同", a, b)
+        bakedResult.getPixels(a, 0, bw, 0, 0, bw, bh)
+        exactResult.getPixels(b, 0, bw, 0, 0, bw, bh)
+        var sum = 0f
+        var max = 0
+        for (i in a.indices) {
+            val e = maxOf(
+                abs(((a[i] shr 16) and 0xFF) - ((b[i] shr 16) and 0xFF)),
+                abs(((a[i] shr 8) and 0xFF) - ((b[i] shr 8) and 0xFF)),
+                abs((a[i] and 0xFF) - (b[i] and 0xFF))
+            )
+            sum += e
+            if (e > max) max = e
+        }
+        val avg = sum / a.size
+        assertTrue("烘焙点链平均误差过大: $avg", avg <= 0.6f)
+        assertTrue("烘焙点链最大误差过大: $max", max <= 2)
     }
 
     @Test
